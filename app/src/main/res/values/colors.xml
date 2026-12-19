@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- خلفيات (داكن أنيق عالي التباين) -->
+    <color name="bg_primary">#080C14</color>
+    <color name="bg_card">#131A28</color>
+    <color name="bg_card_feature">#101C30</color>
+    <color name="bg_input">#1C2637</color>
+    <color name="bg_answer">#070B12</color>
+    <color name="bg_log">#05080E</color>
+    <color name="bg_subcard">#18233A</color>
+
+    <!-- ألوان التمييز: الفاتح للنصوص فوق الخلفيات الداكنة، والعميق لخلفيات الأزرار -->
+    <color name="accent_blue">#3B82F6</color>
+    <color name="accent_blue_deep">#2563EB</color>
+    <color name="accent_blue_soft">#60A5FA</color>
+    <color name="accent_green">#10B981</color>
+    <color name="accent_green_soft">#34D399</color>
+    <color name="accent_red">#EF4444</color>
+    <color name="accent_red_deep">#DC2626</color>
+    <color name="accent_red_soft">#F87171</color>
+    <color name="accent_amber">#F59E0B</color>
+    <color name="accent_amber_soft">#FBBF24</color>
+
+    <!-- نصوص -->
+    <color name="text_primary">#F8FAFC</color>
+    <color name="text_secondary">#A7B4C8</color>
+    <color name="text_muted">#7F8EA6</color>
+
+    <!-- حدود -->
+    <color name="stroke_subtle">#26334D</color>
+    <color name="stroke_input">#38486A</color>
+    <color name="stroke_feature">#2F5596</color>
+
+    <!-- خلفيات شارات الحالة (شفافية ~13%) تُستخدم مع backgroundTint -->
+    <color name="badge_green_bg">#2210B981</color>
+    <color name="badge_amber_bg">#22F59E0B</color>
+    <color name="badge_red_bg">#22EF4444</color>
+    <color name="badge_blue_bg">#223B82F6</color>
+</resources>

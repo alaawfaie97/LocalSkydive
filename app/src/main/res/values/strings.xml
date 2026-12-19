@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">LocalSkydive</string>
+    <string name="accessibility_service_label">LocalSkydive Agent</string>
+    <string name="accessibility_service_description">Allows LocalSkydive Agent to read on-screen UI elements, perform gestures, and capture screenshots to execute voice and text commands.</string>
+
+    <!-- Accessibility Activation & Restricted Settings -->
+    <string name="btn_open_app_info">🔓 Open App Info (Allow Restricted Settings)</string>
+    <string name="one_ui_restricted_note">Android 13+ / One UI tip: If Accessibility appears greyed out as "Restricted setting", tap "Open App Info" above → menu (⋮) → "Allow restricted settings", then return and enable LocalSkydive Agent.</string>
+    <string name="a11y_already_connected">Accessibility Service is already enabled and connected ✅</string>
+    <string name="a11y_open_hint">Select %1$s, enable it, then return to the app</string>
+    <string name="a11y_open_failed">Could not open Accessibility Settings automatically — open it from device Settings</string>
+    <string name="a11y_status_connected">Accessibility Service: Enabled &amp; connected ✅</string>
+    <string name="a11y_status_waiting">Accessibility Service: Waiting for connection…</string>
+    <string name="a11y_status_timeout">Accessibility Service: Connection timed out ⚠️</string>
+    <string name="a11y_status_disabled">Accessibility Service: Disabled ❌</string>
+    <string name="a11y_wait_connecting">⏳ Enabled in Settings — waiting for service connection…</string>
+    <string name="a11y_wait_connected">✅ Accessibility Service connected successfully.</string>
+    <string name="a11y_wait_timeout">⚠️ Connection timed out — try toggling the service off/on in Settings or allowing restricted settings.</string>
+    <string name="a11y_wait_not_enabled">Service not enabled yet — if "Restricted settings" appears, tap "Open App Info" above.</string>
+    <string name="one_ui_app_info_toast">Tap the top-right menu (⋮) → "Allow restricted settings"</string>
+    <string name="one_ui_app_info_fallback">Long-press the LocalSkydive app icon → App info</string>
+
+    <!-- Quick Launch Shortcuts -->
+    <string name="quick_launch_title">Quick Launch Shortcuts</string>
+    <string name="btn_pin_widget">📌 Pin Home Screen Widget</string>
+    <string name="btn_add_qs_tile">🧩 Add Quick Settings Tile</string>
+    <string name="widget_pin_unsupported">Your launcher does not support auto-pinning — add the LocalSkydive widget manually from the Home screen</string>
+    <string name="widget_pin_requested">Requested to pin the LocalSkydive widget to the Home screen ✅</string>
+    <string name="widget_pin_failed">Could not pin widget automatically — long-press the Home screen to add it manually</string>
+    <string name="tile_api_unsupported">Auto-adding Quick Settings tiles requires Android 13+ — add it manually from the Quick Settings panel</string>
+    <string name="tile_added_or_exists">LocalSkydive tile was added or already exists in Quick Settings ✅</string>
+    <string name="tile_add_failed">Could not add tile automatically — swipe down Quick Settings and tap Edit to add LocalSkydive</string>
+
+    <!-- Security & Intelligence Controls -->
+    <string name="security_intel_title">🛡️ Security &amp; Interactive Intelligence</string>
+    <string name="encryption_status_active">🔒 API keys encrypted with Android KeyStore</string>
+    <string name="encryption_status_partial">⚠️ Encryption active, but a key is pending migration</string>
+    <string name="encryption_status_fallback">⚠️ Hardware encryption unavailable — local fallback mode</string>
+    <string name="toggle_pause_on_user_touch">Pause when user touches the screen</string>
+    <string name="toggle_action_verification">Smart post-tap verification &amp; self-healing</string>
+    <string name="toggle_live_annotations">Live tap indicator &amp; on-screen announcements</string>
+    <string name="toggle_block_system_installers">Protect permission dialogs &amp; app installers</string>
+    <string name="toggle_adaptive_zoom">Adaptive zoom for dense UI regions</string>
+    <string name="toggle_clipboard_fallback">Allow clipboard paste fallback (off by default for privacy)</string>
+</resources>

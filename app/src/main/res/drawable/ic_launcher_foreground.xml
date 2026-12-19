@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Parachute Canopy (LocalSkydive emblem) -->
+    <path android:pathData="M28,48 C28,33.5 39.6,25 54,25 C68.4,25 80,33.5 80,48 C74,45.2 68.5,45.2 63,48 C57,45.2 51,45.2 45,48 C39.5,45.2 34,45.2 28,48 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="80"
+                android:endY="48"
+                android:startX="28"
+                android:startY="25"
+                android:type="linear">
+                <item android:color="#38BDF8" android:offset="0.0" />
+                <item android:color="#3B82F6" android:offset="0.5" />
+                <item android:color="#34D399" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Canopy inner ribs -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M45,47.5 C46,35 49.5,27 54,25.5"
+        android:strokeColor="#99FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeWidth="1.6" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M63,47.5 C62,35 58.5,27 54,25.5"
+        android:strokeColor="#99FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeWidth="1.6" />
+
+    <!-- Suspension lines converging to the AI core -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M31,47.5 L51,67 M45,47.5 L52.5,66.5 M63,47.5 L55.5,66.5 M77,47.5 L57,67"
+        android:strokeColor="#94A3B8"
+        android:strokeLineCap="round"
+        android:strokeWidth="1.8" />
+
+    <!-- Outer AI Vision/Agent Ring -->
+    <path
+        android:fillColor="#0F172A"
+        android:pathData="M54,72 m-10,0 a10,10 0,1 1,20 0 a10,10 0,1 1,-20 0"
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="2.4" />
+
+    <!-- Inner AI Spark Diamond -->
+    <path
+        android:fillColor="#34D399"
+        android:pathData="M54,65.5 L56.2,69.8 L60.5,72 L56.2,74.2 L54,78.5 L51.8,74.2 L47.5,72 L51.8,69.8 Z" />
+</vector>

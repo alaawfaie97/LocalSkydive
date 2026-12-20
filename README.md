@@ -46,7 +46,7 @@
 - **Smart Manual Handoff:** Pauses automatically for OTPs, passwords, or CAPTCHAs and lets you resume with one tap.
 - **Floating Bar, Home Screen Widget & Quick Settings Tile:** Auto-hides during execution and restores when done.
 
-### 8. Assistant UX, Offline Tools, Live Ink, OAuth & Realtime Sessions *(ported from Freedive, MIT)*
+### 8. Assistant UX, Offline Tools, Live Ink, OAuth & Realtime Sessions
 - **Instant Offline Local Tools (`localtools/`):** Zero-token math (`LocalMathEngine`), unit conversion (`LocalUnitConverter`), and world clock / timezone meeting conversion (`LocalWorldClock`) wired into `FastPathRouter` and exposed in the system text selection menu (`ACTION_PROCESS_TEXT` via `TextSelectionActivity`). Supports English & Arabic input formats.
 - **Default Digital Assistant (`assistant/`):** Register LocalSkydive as Android's default digital assistant (`VoiceInteractionService`) to launch the floating bar with the power button or corner swipe.
 - **Accessibility Upgrades:** API 32+ guarded Native Drag (`ACTION_DRAG_START` / `ACTION_DRAG_DROP` with path fallback) and API 33+ guarded `InputConnection` search submission (`IME_ACTION_SEARCH` with SHA-256 freshness validation).
@@ -144,10 +144,6 @@ The APK will be generated at:
 > **Note on Native Libraries:** `app/src/main/jniLibs/arm64-v8a/` bundles prebuilt `llama.cpp` and Qualcomm Hexagon HTP shared libraries (`*.so`). If you fork or host this repository, consider tracking `*.so` files with **Git LFS** or attaching them as release artifacts.
 
 ---
-
-## 🙏 Acknowledgments
-
-- Features from **Assistant UX, Offline Local Tools, Floating Answer Card, Pointer Mode, Email Draft Card, Pause/Resume, Step Review, Manual Chained Commands, Continuous Voice / Speculative Planning, Streaming Ink Canvas, Browser OAuth (ChatGPT Responses & OpenRouter), Gemini Nano integration, Realtime WebSocket, and WebRTC Live Sessions** were adapted from **[LarryWg/freedive](https://github.com/LarryWg/freedive)** under the **MIT License**.
 
 ## 📄 License
 

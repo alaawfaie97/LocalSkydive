@@ -6,10 +6,12 @@ import android.app.NotificationManager
 import android.content.Context
 import android.graphics.PointF
 import android.graphics.Rect
+import android.graphics.RectF
 import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.view.ViewConfiguration
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import com.localskydive.agent.accessibility.ListCollectStopReason
@@ -19,6 +21,13 @@ import com.localskydive.agent.accessibility.StateSummary
 import com.localskydive.agent.accessibility.UiElement
 import com.localskydive.agent.accessibility.WindowPolicy
 import com.localskydive.agent.config.AgentPreferences
+import com.localskydive.agent.ink.InkCanvasBaseline
+import com.localskydive.agent.ink.InkCanvasStop
+import com.localskydive.agent.ink.InkLine
+import com.localskydive.agent.ink.InkOverlayController
+import com.localskydive.agent.ink.inkCanvasStop
+import com.localskydive.agent.ink.inkCanvasStopMessage
+import com.localskydive.agent.live.RealtimeLiveController
 import com.localskydive.agent.mcp.ExternalMcpClient
 import com.localskydive.agent.memory.LearnedStep
 import com.localskydive.agent.memory.LongTermMemoryStore
@@ -26,17 +35,24 @@ import com.localskydive.agent.memory.MemoryCategory
 import com.localskydive.agent.memory.SkillMemoryStore
 import com.localskydive.agent.memory.TaskLedger
 import com.localskydive.agent.memory.TaskLedgerStore
+import com.localskydive.agent.overlay.AnswerFollowUpContext
+import com.localskydive.agent.overlay.EmailDraftOverlay
+import com.localskydive.agent.overlay.FloatingAnswerOverlay
 import com.localskydive.agent.overlay.FloatingOverlayService
+import com.localskydive.agent.overlay.PointerOverlay
 import com.localskydive.agent.overlay.SkydiveOverlays
+import com.localskydive.agent.overlay.StepReviewOverlay
 import com.localskydive.agent.overlay.TapIndicatorOverlay
 import com.localskydive.agent.safety.HandoffReason
 import com.localskydive.agent.safety.SafetyGuard
 import com.localskydive.agent.tools.AndroidToolBox
+import com.localskydive.agent.tools.EmailDraftParser
 import com.localskydive.agent.tools.ShizukuBridge
 import com.localskydive.agent.ui.HandoffBridge
 import com.localskydive.agent.ui.ItemPickerBridge
 import com.localskydive.agent.ui.PickerRequest
 import com.localskydive.agent.virtualdisplay.VirtualDisplayController
+import com.localskydive.agent.voice.ContinuousVoiceSignals
 import com.localskydive.agent.voice.TtsSpeaker
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
@@ -61,13 +77,54 @@ data class ChatMessage(
     val timestamp: String
 )
 
+/** Freedive Phase 3 — Agent lifecycle state (IDLE / RUNNING / PAUSED / WAITING_APPROVAL). */
+enum class AgentRunState { IDLE, RUNNING, PAUSED, WAITING_APPROVAL }
+
+/** Freedive Phase 3 — Pure Pause/Resume controller with epoch invalidation. */
+class AgentPauseController {
+    @Volatile
+    var isPaused: Boolean = false
+        private set
+
+    @Volatile
+    var epoch: Long = 0L
+        private set
+
+    @Synchronized
+    fun requestPause(): Boolean {
+        if (isPaused) return false
+        isPaused = true
+        epoch++
+        return true
+    }
+
+    @Synchronized
+    fun requestResume(): Boolean {
+        if (!isPaused) return false
+        isPaused = false
+        epoch++
+        return true
+    }
+
+    fun changedSince(observedEpoch: Long): Boolean = epoch != observedEpoch
+
+    @Synchronized
+    fun reset() {
+        if (isPaused) {
+            isPaused = false
+            epoch++
+        }
+    }
+}
+
 data class AgentState(
     val isRunning: Boolean = false,
     val lastCommand: String = "",
     val statusBadge: String = "Ready",
     val answerText: String = "",
     val chatHistory: List<ChatMessage> = emptyList(),
-    val logs: List<String> = emptyList()
+    val logs: List<String> = emptyList(),
+    val runState: AgentRunState = AgentRunState.IDLE
 )
 
 object AgentOrchestrator {
@@ -82,6 +139,65 @@ object AgentOrchestrator {
     private val _state = MutableStateFlow(AgentState())
     val state: StateFlow<AgentState> = _state.asStateFlow()
 
+    /** Freedive Phase 3 — Pause/Resume controller. */
+    private val pauseController = AgentPauseController()
+
+    fun isPaused(): Boolean = pauseController.isPaused
+
+    fun togglePause(): Boolean {
+        if (pauseController.isPaused) {
+            requestResume()
+            return false
+        }
+        requestPause()
+        return pauseController.isPaused
+    }
+
+    fun requestPause(): Boolean {
+        val cur = _state.value
+        if (!cur.isRunning || !pauseController.requestPause()) return false
+        pushState(
+            runState = AgentRunState.PAUSED,
+            badge = "⏸️ Paused",
+            logEntry = "⏸️ Paused: planning/network/screenshots suspended — tap Resume to continue"
+        )
+        return true
+    }
+
+    fun requestResume(): Boolean {
+        if (!pauseController.requestResume()) return false
+        pushState(
+            runState = AgentRunState.RUNNING,
+            badge = "▶️ Resuming...",
+            logEntry = "▶️ Resumed: recapturing screen and UI tree before continuing"
+        )
+        return true
+    }
+
+    private suspend fun awaitPauseIfNeeded(): Boolean {
+        if (!pauseController.isPaused) return false
+        while (pauseController.isPaused) {
+            if (SafetyGuard.isCancelled()) return true
+            delay(120L)
+        }
+        pushState(logEntry = "▶️ Resumed after pause — re-reading screen and re-planning")
+        return true
+    }
+
+    /** Freedive Phase 2 — Follow-up question from the floating answer card. */
+    fun executeFollowUp(context: Context, followUp: String): Boolean {
+        val question = followUp.trim()
+        if (question.isBlank()) return false
+        val appCtx = context.applicationContext
+        val prefs = AgentPreferences(appCtx)
+        val prompt = AnswerFollowUpContext.buildPrompt(modelSignature(prefs)) ?: return false
+        executeCommand(appCtx, question, followUpContext = prompt)
+        return true
+    }
+
+    internal fun modelSignature(prefs: AgentPreferences): String =
+        "${if (prefs.useExternalApi) "ext" else "loc"}|${prefs.activeBaseUrl()}|${prefs.activeModelName()}"
+
     fun clearChatHistory() {
         _state.value = _state.value.copy(
             answerText = "",
@@ -95,16 +211,23 @@ object AgentOrchestrator {
 
     fun stopImmediately() {
         SafetyGuard.requestCancel()
+        pauseController.reset()
+        SpeculativeVoicePlanner.cancel()
         ItemPickerBridge.cancelActive()
         HandoffBridge.cancelActive()
         SkydiveAccessibilityService.instance?.cancelActiveGesture()
         SkydiveOverlays.clearAll()
+        FloatingAnswerOverlay.close()
+        EmailDraftOverlay.close()
+        PointerOverlay.clear()
+        InkOverlayController.clear()
         FloatingOverlayService.setTemporarilyHidden(false)
         TtsSpeaker.stop()
         activeJob?.cancel()
         activeJob = null
         pushState(
             isRunning = false,
+            runState = AgentRunState.IDLE,
             badge = "Stopped",
             answer = "Execution cancelled immediately.",
             logEntry = "🛑 Agent stopped by user"
@@ -232,7 +355,7 @@ object AgentOrchestrator {
         }
     }
 
-    fun executeCommand(context: Context, command: String) {
+    fun executeCommand(context: Context, command: String, followUpContext: String = "") {
         val trimmed = command.trim()
         if (trimmed.isBlank()) return
 
@@ -246,6 +369,7 @@ object AgentOrchestrator {
         if (service == null) {
             pushState(
                 isRunning = false,
+                runState = AgentRunState.IDLE,
                 command = trimmed,
                 badge = "Permission required",
                 answer = "Please enable the Accessibility Service first.",
@@ -254,6 +378,13 @@ object AgentOrchestrator {
             return
         }
 
+        // Freedive Phases 2/3/4/5 — Reset overlays and pause state on each new run.
+        FloatingAnswerOverlay.close()
+        EmailDraftOverlay.close()
+        PointerOverlay.clear()
+        InkOverlayController.clear()
+        pauseController.reset()
+
         activeJob?.cancel()
         SafetyGuard.resetCancel()
         TtsSpeaker.init(appCtx)
@@ -261,6 +392,12 @@ object AgentOrchestrator {
         val prefs = AgentPreferences(appCtx)
         val fastPath = FastPathRouter(appCtx)
         val toolBox = AndroidToolBox(appCtx)
+        val speculativeFirst = if (followUpContext.isBlank()) {
+            SpeculativeVoicePlanner.takePreparedForCommand(trimmed, prefs)
+        } else {
+            SpeculativeVoicePlanner.cancel()
+            null
+        }
 
         activeJob = scope.launch {
             pushState(
@@ -349,7 +486,7 @@ object AgentOrchestrator {
                     finishWithAnswer(
                         appCtx,
                         prefs,
-                        badge = "⚡ Fast Path · ${fast.latencyMs}ms",
+                        badge = fast.badge.ifBlank { "⚡ Fast Path · ${fast.latencyMs}ms" },
                         answer = fast.message,
                         logEntry = "⚡ [Fast Path · ${fast.latencyMs}ms] ${fast.message}"
                     )
@@ -667,6 +804,8 @@ object AgentOrchestrator {
             }
 
             try {
+            var speculativeReady: VlmResponse? = speculativeFirst
+            val stepReviewStrict = StepReviewPolicy.isStrict(prefs.stepReviewMode)
             var step = 0
             while (step < emergencyCircuitBreaker) {
                 step++
@@ -676,12 +815,20 @@ object AgentOrchestrator {
                     logRunTotals()
                     pushState(
                         isRunning = false,
+                        runState = AgentRunState.IDLE,
                         badge = "Stopped",
                         answer = "Execution cancelled.",
-                        logEntry = "🛑 تم الإلغاء قبل الخطوة $step"
+                        logEntry = "🛑 Cancelled before step $step"
                     )
                     return@launch
                 }
+                // Freedive Phase 3 — Pause/Resume gate before screenshots/planning/network.
+                if (awaitPauseIfNeeded()) {
+                    if (SafetyGuard.isCancelled()) return@launch
+                    skipNextScreenshot = false
+                    continue
+                }
+                val turnPauseEpoch = pauseController.epoch
 
                 // Joyride screen-off/lock check before reading tree
                 if (!vdActive && (loopState.screenTurnedOff.get() || !service.isDeviceUnlockedAndInteractive())) {
@@ -961,7 +1108,8 @@ object AgentOrchestrator {
                 val screenSig = screenFp
                 val screenBlocked = blockedByScreen.getOrPut(screenSig) { mutableSetOf() }
                 if (turboEnabled && !wasToolFollowUp && !inFileExtractionLoop && !isSelfApp &&
-                    consecutiveDec2Scrolls == 0 && activeZoom == null && !loopState.lastTapProducedNoChange
+                    consecutiveDec2Scrolls == 0 && activeZoom == null && !loopState.lastTapProducedNoChange &&
+                    !stepReviewStrict
                 ) {
                     val dec = decisionClient.evaluateStep(
                         apiKey = geminiKeyForDecision,
@@ -1180,27 +1328,44 @@ object AgentOrchestrator {
                     pushState(logEntry = stepThinkingSpec.logLine(modelName))
                 }
 
-                val vlmResp = vlmClient.decideNextAction(
-                    baseUrl = baseUrl,
-                    modelName = modelName,
-                    apiKey = apiKey,
-                    isExternal = isExt,
-                    sendImage = sendVision && screenshotB64 != null,
-                    shizukuAvailable = shizukuReady,
-                    userGoal = trimmed,
-                    snapshot = snapshot,
-                    screenshotBase64 = screenshotB64,
-                    history = history,
-                    strictJsonMode = (step > 1 || inFileExtractionLoop),
-                    pinnedContext = pinnedBlock(),
-                    sanitizePromptInjection = prefs.antiPromptInjectionEnabled,
-                    externalMcpToolsPrompt = externalMcpPrompt,
-                    thinkingLevelId = stepThinkingLevelId,
-                    lastActionFeedback = feedbackForVlm,
-                    zoomNotice = zoomNoticeForPrompt,
-                    stepSummaries = loopState.stepSummaries.toList(),
-                    deepReadEnabled = prefs.screenDeepReadEnabled
-                )
+                val preparedResp = if (step == 1) speculativeReady else null
+                speculativeReady = null
+                val vlmResp = if (preparedResp != null) {
+                    pushState(logEntry = "⚡ [Plan while listening] Using pre-planned first step (text-only)")
+                    preparedResp
+                } else {
+                    if (pauseController.changedSince(turnPauseEpoch)) {
+                        skipNextScreenshot = false
+                        continue
+                    }
+                    vlmClient.decideNextAction(
+                        baseUrl = baseUrl,
+                        modelName = modelName,
+                        apiKey = apiKey,
+                        isExternal = isExt,
+                        sendImage = sendVision && screenshotB64 != null,
+                        shizukuAvailable = shizukuReady,
+                        userGoal = trimmed,
+                        snapshot = snapshot,
+                        screenshotBase64 = screenshotB64,
+                        history = history,
+                        strictJsonMode = (step > 1 || inFileExtractionLoop),
+                        pinnedContext = (if (followUpContext.isNotBlank()) "$followUpContext\n" else "") + pinnedBlock(),
+                        sanitizePromptInjection = prefs.antiPromptInjectionEnabled,
+                        externalMcpToolsPrompt = externalMcpPrompt,
+                        thinkingLevelId = stepThinkingLevelId,
+                        lastActionFeedback = feedbackForVlm,
+                        zoomNotice = zoomNoticeForPrompt,
+                        stepSummaries = loopState.stepSummaries.toList(),
+                        deepReadEnabled = prefs.screenDeepReadEnabled,
+                        inkSink = InkOverlayController
+                    )
+                }
+                if (pauseController.changedSince(turnPauseEpoch)) {
+                    pushState(logEntry = "⏸️ Model reply discarded (paused/resumed during request) — re-reading screen")
+                    skipNextScreenshot = false
+                    continue
+                }
                 if (vlmResp.thinkingNotice.isNotBlank()) {
                     pushState(logEntry = vlmResp.thinkingNotice)
                 }
@@ -1213,6 +1378,11 @@ object AgentOrchestrator {
 
                 if (SafetyGuard.isCancelled()) return@launch
 
+                // Freedive Phase 5 — Clear partial ink preview if final action is not draw_ink.
+                if (vlmResp.action !is VlmAction.DrawInk && InkOverlayController.isShowing()) {
+                    InkOverlayController.clear()
+                }
+
                 when (val action = vlmResp.action) {
                     is VlmAction.Answer -> {
                         saveLearnedPlaybookIfSuccessful(action.text)
@@ -1222,9 +1392,23 @@ object AgentOrchestrator {
                             prefs,
                             badge = "$tag · ${vlmResp.timings.totalMs}ms",
                             answer = action.text,
-                            logEntry = "✅ [$timingStr] إجابة: ${action.text}"
+                            logEntry = "✅ [$timingStr] Answer: ${action.text}",
+                            anchorIndex = action.anchor,
+                            snapshot = snapshot
                         )
                         return@launch
+                    }
+
+                    is VlmAction.DrawInk -> {
+                        handleDrawInkAction(appCtx, loopState, action, snapshot, timingStr) { logRunTotals() }
+                        return@launch
+                    }
+
+                    is VlmAction.DraftEmail -> {
+                        RealtimeLiveController.stop(com.localskydive.agent.live.RealtimeCloseReason.EMAIL_DRAFT)
+                        handleDraftEmailAction(action, appCtx, history, timingStr)
+                        skipNextScreenshot = true
+                        continue
                     }
 
                     is VlmAction.Done -> {
@@ -1605,7 +1789,7 @@ object AgentOrchestrator {
                     }
 
                     // === GUI Actions (extracted to private suspend helpers to stay well under JVM 64KB method limit!) ===
-                    is VlmAction.TapElement,
+                                is VlmAction.TapElement,
                     is VlmAction.Tap,
                     is VlmAction.LongPress,
                     is VlmAction.Drag,
@@ -1617,8 +1801,15 @@ object AgentOrchestrator {
                     is VlmAction.ZoomInspect,
                     is VlmAction.Annotate,
                     is VlmAction.Announce,
+                    is VlmAction.PointToElement,
                     is VlmAction.Back,
                     is VlmAction.Home -> {
+                        val reviewOutcome = reviewStepIfNeeded(loopState, action, snapshot)
+                        if (reviewOutcome == StepReviewGate.REJECTED) return@launch
+                        if (reviewOutcome == StepReviewGate.RETRY) {
+                            skipNextScreenshot = false
+                            continue
+                        }
                         loopState.skipNextScreenshot = skipNextScreenshot
                         loopState.scrolledSinceLastWrite = scrolledSinceLastWrite
                         loopState.inFileExtractionLoop = inFileExtractionLoop
@@ -1652,6 +1843,8 @@ object AgentOrchestrator {
                     }
 
                     is VlmAction.RequestHandoff -> {
+                        // Freedive Phase 4 — OTP/password handoff stops continuous listening immediately.
+                        ContinuousVoiceSignals.notifyOtpHandoff()
                         pushState(
                             isRunning = true,
                             badge = "🔐 Waiting for manual action...",
@@ -1956,18 +2149,21 @@ object AgentOrchestrator {
         prefs: AgentPreferences,
         badge: String,
         answer: String,
-        logEntry: String
+        logEntry: String,
+        anchorIndex: Int = -1,
+        snapshot: ScreenSnapshot? = null
     ) {
         val cur = _state.value
         val ts = timeFmt.format(Date())
         val msg = ChatMessage(
-            command = cur.lastCommand.ifBlank { "أمر مباشر" },
+            command = cur.lastCommand.ifBlank { "Direct command" },
             answer = answer,
             badge = badge,
             timestamp = ts
         )
         pushState(
             isRunning = false,
+            runState = AgentRunState.IDLE,
             badge = badge,
             answer = answer,
             logEntry = logEntry,
@@ -1979,6 +2175,19 @@ object AgentOrchestrator {
         }
         if (prefs.ttsEnabled && answer.isNotBlank()) {
             TtsSpeaker.speak(context, answer)
+        }
+        // Freedive Phase 2 — Smart floating answer card (draggable + avoids anchor & keyboard + follow-up)
+        if (prefs.showFloatingAnswerCard && answer.isNotBlank() && !badge.startsWith("❌") &&
+            !InkOverlayController.isShowing()
+        ) {
+            FloatingAnswerOverlay.showForAnswer(
+                context = context,
+                question = cur.lastCommand,
+                answer = answer,
+                modelSignature = modelSignature(prefs),
+                anchorIndex = anchorIndex,
+                snapshot = snapshot
+            )
         }
     }
 
@@ -2035,7 +2244,8 @@ object AgentOrchestrator {
         badge: String? = null,
         answer: String? = null,
         logEntry: String? = null,
-        chatMessage: ChatMessage? = null
+        chatMessage: ChatMessage? = null,
+        runState: AgentRunState? = null
     ) {
         val cur = _state.value
         val ts = timeFmt.format(Date())
@@ -2049,13 +2259,20 @@ object AgentOrchestrator {
         } else {
             cur.chatHistory
         }
+        val nextRunning = isRunning ?: cur.isRunning
+        val nextRunState = runState ?: when {
+            !nextRunning -> AgentRunState.IDLE
+            cur.runState == AgentRunState.PAUSED -> AgentRunState.PAUSED
+            else -> AgentRunState.RUNNING
+        }
         _state.value = cur.copy(
-            isRunning = isRunning ?: cur.isRunning,
+            isRunning = nextRunning,
             lastCommand = command ?: cur.lastCommand,
             statusBadge = badge ?: cur.statusBadge,
             answerText = answer ?: cur.answerText,
             chatHistory = updatedChat,
-            logs = updatedLogs
+            logs = updatedLogs,
+            runState = nextRunState
         )
     }
 
@@ -2225,7 +2442,8 @@ object AgentOrchestrator {
         var currentStep: Int = 0,
         var verifiedActions: Int = 0,
         var noEffectActions: Int = 0,
-        var abortRunRequested: Boolean = false
+        var abortRunRequested: Boolean = false,
+        var reviewInteractionBaseline: Long = -1L
     )
 
     private fun captureSnapshotFor(service: SkydiveAccessibilityService, vdActive: Boolean): ScreenSnapshot =
@@ -2298,7 +2516,10 @@ object AgentOrchestrator {
             state.screenTurnedOff.set(false)
             return "screen_off"
         }
-        if (state.userTouchedDuringRun.get() || state.service.interactionGeneration != preGen) {
+        if (state.userTouchedDuringRun.get() ||
+            (state.service.interactionGeneration != preGen &&
+                state.service.interactionGeneration != state.reviewInteractionBaseline)
+        ) {
             state.userTouchedDuringRun.set(false)
             if (state.prefs.pauseOnUserTouchEnabled) {
                 if (state.prefs.liveAnnotationsEnabled) {
@@ -3019,6 +3240,34 @@ object AgentOrchestrator {
                 pushState(logEntry = "💬 [$timingStr] ${action.text}")
                 state.skipNextScreenshot = true
             }
+            is VlmAction.PointToElement -> {
+                val target = resolvePointTarget(action, snapshot, snapView)
+                if (target == null) {
+                    state.lastActionFeedback =
+                        "⚠️ point_to_element(${action.index}${if (action.query.isNotBlank()) " '${action.query}'" else ""}) failed: element not found on current screen."
+                    state.history.add(state.lastActionFeedback)
+                    pushState(logEntry = "👆 [$timingStr] point_to_element: target not found (${action.query.ifBlank { "index=${action.index}" }})")
+                } else if (state.vdActive) {
+                    state.history.add("Tool(point_to_element) => Not supported on VirtualDisplay. Describe the location in words instead.")
+                    pushState(logEntry = "👆 [$timingStr] point_to_element not supported on VirtualDisplay")
+                } else if (!state.prefs.liveAnnotationsEnabled) {
+                    state.history.add("Tool(point_to_element) => Disabled: liveAnnotationsEnabled=false.")
+                    pushState(logEntry = "👆 [$timingStr] point_to_element disabled in Settings")
+                } else {
+                    val label = action.query.ifBlank { target.displayLabel }
+                        .ifBlank { target.viewId }
+                        .ifBlank { "Element [${target.index}]" }
+                        .take(PointerOverlay.MAX_LABEL_LENGTH)
+                    val shown = PointerOverlay.show(state.appCtx, target.bounds, label, action.durationMs)
+                    state.history.add(
+                        "Tool(point_to_element) => Pointed to [${target.index}] \"$label\" with an animated halo+arrow+label for ${action.durationMs}ms — NO tap was executed" +
+                            (if (shown) "" else " (overlay could not be shown)") +
+                            ". Now answer the user's question in words."
+                    )
+                    pushState(logEntry = "👆 [$timingStr] point_to_element: [${target.index}] \"$label\" (no tap)${if (shown) "" else " — overlay failed"}")
+                }
+                state.skipNextScreenshot = true
+            }
             is VlmAction.Back -> {
                 checkFreshnessOrShortCircuit(state, preActionGen, preActionWinGen, snapshot.packageName, onLogRunTotals)?.let { return it }
                 val backLearnedStep = LearnedStep("gui_back")
@@ -3152,4 +3401,351 @@ object AgentOrchestrator {
         )
 
     private fun sq(v: Int): Long = v.toLong() * v.toLong()
+
+    // ===== Freedive Phase 2, 3, 5 Helpers =====
+
+    private fun handleDraftEmailAction(
+        action: VlmAction.DraftEmail,
+        appCtx: Context,
+        history: MutableList<String>,
+        timingStr: String
+    ) {
+        val draft = EmailDraftParser.parse(action.subject, action.body)
+        if (draft == null) {
+            history.add(
+                "Tool(draft_email) => Error: invalid subject/body. Provide plain text subject (<=${EmailDraftParser.SUBJECT_LIMIT} chars) " +
+                    "and body (<=${EmailDraftParser.BODY_LIMIT} chars, <=${EmailDraftParser.MAX_BODY_LINE_BREAKS} line breaks) with NO header lines."
+            )
+            pushState(logEntry = "✉️ [$timingStr] draft_email rejected — invalid fields")
+        } else {
+            val shown = EmailDraftOverlay.show(appCtx, draft)
+            if (shown) {
+                history.add(
+                    "Tool(draft_email) => Draft shown in floating card (subject=\"${draft.subject}\", ${draft.body.length} chars). " +
+                        "NOT sent: user can copy or open mail app (mailto: with empty recipient). Finish with a short done text."
+                )
+                pushState(logEntry = "✉️ [$timingStr] draft_email: \"${draft.subject}\" (floating card · no send)")
+            } else {
+                history.add("Tool(draft_email) => Error: could not display draft card (overlay/accessibility unavailable).")
+                pushState(logEntry = "✉️ [$timingStr] draft_email: could not display card")
+            }
+        }
+    }
+
+    private enum class StepReviewGate { PROCEED, RETRY, REJECTED }
+
+    private fun reviewTargetElement(action: VlmAction, snapshot: ScreenSnapshot): UiElement? = when (action) {
+        is VlmAction.TapElement -> {
+            snapshot.findByIndex(action.index)
+                ?: action.label.takeIf { it.isNotBlank() }?.let { snapshot.findBestMatch(it) }
+        }
+        is VlmAction.LongPress -> {
+            if (action.index >= 0) snapshot.findByIndex(action.index)
+            else action.label.takeIf { it.isNotBlank() }?.let { snapshot.findBestMatch(it) }
+        }
+        else -> null
+    }
+
+    private suspend fun reviewStepIfNeeded(
+        state: GuiLoopState,
+        action: VlmAction,
+        snapshot: ScreenSnapshot
+    ): StepReviewGate {
+        val kind = StepReviewPolicy.kindOf(action)
+        if (kind.isBlank()) return StepReviewGate.PROCEED
+        val mode = StepReviewPolicy.normalizeMode(state.prefs.stepReviewMode)
+        val detail = StepReviewPolicy.detailOf(action)
+        if (!StepReviewPolicy.requiresReview(mode, kind, detail)) return StepReviewGate.PROCEED
+
+        val element = reviewTargetElement(action, snapshot)
+        val explicitLabel = if (kind == "tap_element" || kind == "tap" || kind == "long_press") detail else ""
+        val label = explicitLabel.ifBlank { element?.displayLabel.orEmpty() }
+        val description = StepReviewPolicy.describeAction(kind, label, detail)
+        val target = StepReviewPolicy.buildTarget(snapshot.packageName, snapshot.windowGeneration, element, label)
+        val bounds = element?.effectiveBounds?.let { Rect(it) }
+        val targetIndex = StepReviewPolicy.targetIndexOf(action)
+        pushState(
+            runState = AgentRunState.WAITING_APPROVAL,
+            badge = "🛡️ Step review",
+            logEntry = "🛡️ Review before executing: $description" +
+                (if (target.label.isNotBlank()) " · target: \"${target.label}\"" else "") +
+                " (${if (mode == StepReviewMode.STRICT) "STRICT" else "QUICK"})"
+        )
+        val outcome = StepReviewOverlay.awaitDecision(
+            appCtx = state.appCtx,
+            request = StepReviewOverlay.Request(
+                actionKind = kind,
+                description = description,
+                targetLabel = target.label,
+                packageName = target.packageName,
+                windowGeneration = target.windowGeneration,
+                targetBounds = bounds,
+                targetIndex = targetIndex,
+                timeoutMs = StepReviewPolicy.REVIEW_TIMEOUT_MS
+            )
+        ) { captureSnapshotFor(state.service, state.vdActive) }
+
+        return when (outcome.decision) {
+            StepReviewOverlay.Decision.APPROVED -> {
+                val fresh = captureSnapshotFor(state.service, state.vdActive)
+                val current = StepReviewPolicy.findCurrentTarget(target, fresh, targetIndex)
+                val changed = StepReviewPolicy.targetChanged(target, current)
+                if (changed != StepReviewInvalidation.NONE) {
+                    pushState(
+                        runState = AgentRunState.RUNNING,
+                        badge = "⏹️ Approval cancelled",
+                        logEntry = "🛡️ Auto-invalidated approval before execution: ${StepReviewPolicy.invalidationMessage(changed)}"
+                    )
+                    state.history.add(
+                        "⚠️ Step review approval discarded before execution (${changed.name}): NOT executed. Re-read the screen."
+                    )
+                    return StepReviewGate.RETRY
+                }
+                state.userTouchedDuringRun.set(false)
+                state.reviewInteractionBaseline = state.service.interactionGeneration
+                pushState(
+                    runState = AgentRunState.RUNNING,
+                    badge = "✅ Allowed once — executing",
+                    logEntry = "✅ Allow once: $description"
+                )
+                StepReviewGate.PROCEED
+            }
+            StepReviewOverlay.Decision.INVALIDATED -> {
+                val msg = StepReviewPolicy.invalidationMessage(outcome.invalidation)
+                pushState(
+                    runState = AgentRunState.RUNNING,
+                    badge = "⏹️ Approval invalidated",
+                    logEntry = "🛡️ Auto-invalidated approval: ${msg.ifBlank { "screen changed / timed out" }}"
+                )
+                state.history.add(
+                    "⚠️ Step review auto-invalidated (${outcome.invalidation.name}): NOT executed — $msg. Re-read the fresh screen."
+                )
+                StepReviewGate.RETRY
+            }
+            StepReviewOverlay.Decision.REJECTED -> {
+                finishWithAnswer(
+                    state.appCtx,
+                    state.prefs,
+                    badge = "⛔ Step denied",
+                    answer = "Execution stopped because you denied step: $description",
+                    logEntry = "⛔ User denied step: $description — stopped"
+                )
+                StepReviewGate.REJECTED
+            }
+            StepReviewOverlay.Decision.UNAVAILABLE -> {
+                finishWithAnswer(
+                    state.appCtx,
+                    state.prefs,
+                    badge = "⚠️ Review unavailable",
+                    answer = "Could not display step review overlay (missing Overlay/Accessibility permission) — cancelled: $description",
+                    logEntry = "⚠️ Could not display step review overlay ($kind: $description) — stopped"
+                )
+                StepReviewGate.REJECTED
+            }
+        }
+    }
+
+    private fun resolvePointTarget(
+        action: VlmAction.PointToElement,
+        snapshot: ScreenSnapshot,
+        snapView: ScreenVerifier.SnapshotView
+    ): UiElement? {
+        if (action.index >= 0) {
+            snapshot.findByIndex(action.index)?.let { return it }
+        }
+        val q = action.query.trim()
+        if (q.isNotBlank()) {
+            val hits = ScreenVerifier.findElements(snapView, q, maxResults = 3)
+            hits.firstOrNull { it.score >= 0.45 }?.let { hit ->
+                snapshot.findByIndex(hit.element.index)?.let { return it }
+            }
+            snapshot.findBestMatch(q)?.let { return it }
+        }
+        return null
+    }
+
+    private suspend fun handleDrawInkAction(
+        appCtx: Context,
+        state: GuiLoopState,
+        action: VlmAction.DrawInk,
+        snapshot: ScreenSnapshot,
+        timingStr: String,
+        onLogRunTotals: () -> Unit
+    ) {
+        if (action.canvas) {
+            drawInkOnCanvas(appCtx, state, action, snapshot, timingStr, onLogRunTotals)
+            return
+        }
+        val drawing = action.drawing
+        val strokeCount = drawing.strokeCount
+        val pointCount = drawing.pointCount
+        if (state.vdActive) {
+            onLogRunTotals()
+            finishWithAnswer(
+                appCtx, state.prefs,
+                badge = "⚠️ Ink not supported",
+                answer = "Floating ink overlay is not supported on Virtual Display — use the main screen.",
+                logEntry = "⚠️ [$timingStr] draw_ink on VirtualDisplay — rejected"
+            )
+            return
+        }
+        val shown = InkOverlayController.show(appCtx, drawing)
+        onLogRunTotals()
+        if (shown) {
+            finishWithAnswer(
+                appCtx, state.prefs,
+                badge = "🎨 Ink · $strokeCount strokes",
+                answer = "Drew $strokeCount strokes ($pointCount points) on the floating ink page. Tap Save to export PNG to Pictures/LocalSkydive or Close to dismiss.",
+                logEntry = "🎨 [$timingStr] draw_ink: $strokeCount strokes · $pointCount pts (Pip Ink overlay)"
+            )
+        } else {
+            finishWithAnswer(
+                appCtx, state.prefs,
+                badge = "❌ Ink overlay failed",
+                answer = "Could not display floating ink page (Overlay or Accessibility unavailable).",
+                logEntry = "❌ [$timingStr] draw_ink: could not show floating ink page"
+            )
+        }
+    }
+
+    private suspend fun drawInkOnCanvas(
+        appCtx: Context,
+        state: GuiLoopState,
+        action: VlmAction.DrawInk,
+        snapshot: ScreenSnapshot,
+        timingStr: String,
+        onLogRunTotals: () -> Unit
+    ) {
+        val service = state.service
+        val drawing = action.drawing
+        val strokeCount = drawing.strokeCount
+        val appLabel = snapshot.packageName.substringAfterLast('.').ifBlank { "current app" }
+        fun abort(badge: String, answer: String, log: String) {
+            onLogRunTotals()
+            finishWithAnswer(appCtx, state.prefs, badge = badge, answer = answer, logEntry = "[$timingStr] $log")
+        }
+        if (state.vdActive) {
+            abort(
+                "⚠️ Canvas ink not supported",
+                "Drawing inside an app canvas is not supported on Virtual Display — use the main screen.",
+                "⚠️ draw_ink(canvas) on VirtualDisplay — rejected"
+            )
+            return
+        }
+        if (snapshot.imeVisible) {
+            abort(
+                "⏹️ Keyboard open",
+                "Stopped before drawing: the keyboard is covering the canvas area — close it and retry.",
+                "⏹️ draw_ink(canvas): keyboard visible before start — stopped"
+            )
+            return
+        }
+        val area = InkOverlayController.resolveCanvasArea(service, snapshot, action.canvasRect)
+        if (area == null) {
+            abort(
+                "⚠️ No visible canvas area",
+                "Could not find a large enough unobstructed drawing area — open a canvas and try again.",
+                "⚠️ draw_ink(canvas): invalid canvas area (req=${action.canvasRect})"
+            )
+            return
+        }
+        val initialProbe = InkOverlayController.probeCanvasWindow(service, area)
+        val baseline = InkCanvasBaseline(snapshot.packageName, initialProbe.windowId)
+        val initialStop = inkCanvasStop(baseline, initialProbe, area)
+        if (initialStop != InkCanvasStop.NONE) {
+            abort(
+                "⏹️ Canvas not ready",
+                "Stopped before drawing: ${inkCanvasStopMessage(initialStop)}.",
+                "⏹️ draw_ink(canvas): initial probe failed (${initialStop.name})"
+            )
+            return
+        }
+        InkOverlayController.clear()
+        val page = RectF(area.left.toFloat(), area.top.toFloat(), area.right.toFloat(), area.bottom.toFloat())
+        val lines = drawing.strokes.map { InkLine(it, page) }
+        val slop = ViewConfiguration.get(appCtx).scaledTouchSlop * 1.5f
+        if (lines.any { !it.movesPast(slop) }) {
+            abort(
+                "⚠️ Strokes too short",
+                "Rejected: one or more strokes are too short and could be treated as taps.",
+                "⚠️ draw_ink(canvas): stroke shorter than touch slop — rejected"
+            )
+            return
+        }
+        pushState(
+            runState = AgentRunState.WAITING_APPROVAL,
+            badge = "🖌️ Canvas approval ($strokeCount strokes)",
+            logEntry = "🖌️ [$timingStr] draw_ink(canvas): awaiting approval for $strokeCount strokes on $appLabel"
+        )
+        val decision = InkOverlayController.awaitCanvasApproval(appCtx, strokeCount, appLabel) {
+            inkCanvasStop(baseline, InkOverlayController.probeCanvasWindow(service, area), area)
+        }
+        if (decision != InkOverlayController.InkApprovalDecision.APPROVED) {
+            when (decision) {
+                InkOverlayController.InkApprovalDecision.REJECTED ->
+                    abort("⛔ Drawing cancelled", "Drawing cancelled — no strokes were sent.", "⛔ User rejected $strokeCount strokes on $appLabel")
+                InkOverlayController.InkApprovalDecision.INVALIDATED ->
+                    abort("⏹️ Approval expired", "Drawing approval was automatically cancelled (window/app changed, keyboard opened, or 25s timeout).", "⏹️ Canvas approval invalidated")
+                else ->
+                    abort("⚠️ Approval unavailable", "Could not display drawing approval bar — no strokes were sent.", "⚠️ Canvas approval overlay unavailable")
+            }
+            return
+        }
+        val approvedStop = inkCanvasStop(baseline, InkOverlayController.probeCanvasWindow(service, area), area)
+        if (approvedStop != InkCanvasStop.NONE) {
+            abort("⏹️ Stopped before drawing", "Stopped before first stroke: ${inkCanvasStopMessage(approvedStop)}.", "⏹️ Post-approval probe failed (${approvedStop.name})")
+            return
+        }
+        pushState(
+            runState = AgentRunState.RUNNING,
+            badge = "🖌️ Drawing… (0/$strokeCount)",
+            logEntry = "🖌️ [$timingStr] draw_ink(canvas): starting $strokeCount strokes on $appLabel"
+        )
+        state.userTouchedDuringRun.set(false)
+        state.reviewInteractionBaseline = service.interactionGeneration
+        var drawn = 0
+        var stop = InkCanvasStop.NONE
+        var dispatchFailed = false
+        for (line in lines) {
+            if (SafetyGuard.isCancelled()) break
+            val probe = InkOverlayController.probeCanvasWindow(service, area)
+            stop = inkCanvasStop(baseline, probe, area)
+            if (stop != InkCanvasStop.NONE) break
+            val ok = service.inkStrokePath(line.path, line.gestureDuration)
+            if (!ok) {
+                dispatchFailed = true
+                break
+            }
+            drawn++
+            pushState(badge = "🖌️ Drawing… ($drawn/$strokeCount)")
+            delay(90L)
+        }
+        onLogRunTotals()
+        when {
+            dispatchFailed -> finishWithAnswer(
+                appCtx, state.prefs,
+                badge = "⚠️ Stroke failed",
+                answer = "Gesture dispatch failed after $drawn of $strokeCount strokes.",
+                logEntry = "⚠️ [$timingStr] draw_ink(canvas): dispatch failed at $drawn/$strokeCount"
+            )
+            stop != InkCanvasStop.NONE -> finishWithAnswer(
+                appCtx, state.prefs,
+                badge = "⏹️ Drawing stopped",
+                answer = "Stopped after $drawn/$strokeCount strokes: ${inkCanvasStopMessage(stop)}.",
+                logEntry = "⏹️ [$timingStr] draw_ink(canvas): stopped at $drawn/$strokeCount (${stop.name})"
+            )
+            SafetyGuard.isCancelled() -> finishWithAnswer(
+                appCtx, state.prefs,
+                badge = "🛑 Cancelled",
+                answer = "Drawing cancelled after $drawn/$strokeCount strokes.",
+                logEntry = "🛑 [$timingStr] draw_ink(canvas): cancelled at $drawn/$strokeCount"
+            )
+            else -> finishWithAnswer(
+                appCtx, state.prefs,
+                badge = "🖌️ Done · $drawn strokes",
+                answer = "Drew $drawn/$strokeCount strokes inside $appLabel.",
+                logEntry = "🖌️ [$timingStr] draw_ink(canvas): finished $drawn/$strokeCount strokes"
+            )
+        }
+    }
 }

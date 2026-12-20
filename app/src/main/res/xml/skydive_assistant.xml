@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Android 12+ requires a non-null recognitionService string but ignores its value
+  (we never request assist data/screenshots — our own floating bar is used instead).
+-->
+<voice-interaction-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:sessionService="com.localskydive.agent.assistant.SkydiveVoiceInteractionSessionService"
+    android:recognitionService="com.localskydive.agent.assistant.SkydiveVoiceRecognitionUnused"
+    android:supportsAssist="true" />

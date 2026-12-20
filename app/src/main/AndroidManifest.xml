@@ -12,6 +12,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <!-- Freedive Phase 7 — WebRTC live session: screen sharing via MediaProjection in a foreground service -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
@@ -59,6 +61,22 @@
             android:theme="@style/Theme.LocalSkydive"
             android:windowSoftInputMode="adjustResize" />
 
+        <!-- Freedive Phase 1 — Text selection menu (ACTION_PROCESS_TEXT): dark read-only dialog -->
+        <activity
+            android:name=".ui.TextSelectionActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:label="@string/selection_action"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@style/Theme.LocalSkydive.SelectionDialog">
+            <intent-filter>
+                <action android:name="android.intent.action.PROCESS_TEXT" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity>
+
         <service
             android:name=".accessibility.SkydiveAccessibilityService"
             android:exported="false"
@@ -90,6 +108,19 @@
                 android:value="Local on-device llama.cpp NPU inference server" />
         </service>
 
+        <!-- Freedive Phase 6 — Browser OAuth loopback listener (127.0.0.1 · shortService + instant cancel) -->
+        <service
+            android:name=".auth.OAuthLoopbackService"
+            android:exported="false"
+            android:foregroundServiceType="shortService" />
+
+        <!-- Freedive Phase 7 — WebRTC live call session (gpt-live-1.2 · mediaProjection|microphone) -->
+        <service
+            android:name=".live.LiveCallService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection|microphone"
+            android:stopWithTask="true" />
+
         <service
             android:name=".mcp.McpServerService"
             android:exported="false"
@@ -108,6 +139,24 @@
                 <action android:name="android.service.notification.NotificationListenerService" />
             </intent-filter>
         </service>
+
+        <!-- Freedive Phase 1 — Default Digital Assistant: opens the floating bar immediately -->
+        <service
+            android:name=".assistant.SkydiveVoiceInteractionService"
+            android:exported="true"
+            android:permission="android.permission.BIND_VOICE_INTERACTION">
+            <intent-filter>
+                <action android:name="android.service.voice.VoiceInteractionService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.voice_interaction"
+                android:resource="@xml/skydive_assistant" />
+        </service>
+
+        <service
+            android:name=".assistant.SkydiveVoiceInteractionSessionService"
+            android:exported="true"
+            android:permission="android.permission.BIND_VOICE_INTERACTION" />
 
         <receiver
             android:name=".ui.HandoffActionReceiver"

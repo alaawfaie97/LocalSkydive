@@ -25,14 +25,25 @@ import android.view.ViewConfiguration
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.TextView
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.localskydive.agent.MainActivity
 import com.localskydive.agent.R
+import com.localskydive.agent.auth.OAuthCredentialHolder
 import com.localskydive.agent.config.AgentPreferences
 import com.localskydive.agent.engine.AgentOrchestrator
+import com.localskydive.agent.engine.AgentRunState
+import com.localskydive.agent.engine.SpeculativeVoicePlanner
+import com.localskydive.agent.live.LiveCallService
+import com.localskydive.agent.live.RealtimeCloseReason
+import com.localskydive.agent.live.RealtimeLiveController
+import com.localskydive.agent.live.realtimeCloseReasonMessage
 import com.localskydive.agent.tile.SkydiveTileService
 import com.localskydive.agent.virtualdisplay.VirtualDisplayController
+import com.localskydive.agent.voice.ContinuousVoiceCoordinator
+import com.localskydive.agent.voice.ContinuousVoiceStage
+import com.localskydive.agent.voice.ContinuousVoiceStop
 import com.localskydive.agent.voice.GeminiAudioTranscriber
 import com.localskydive.agent.voice.VadState
 import com.localskydive.agent.voice.VoiceCommandManager
@@ -59,14 +70,20 @@ class FloatingOverlayService : Service() {
     private var overlayMeterJob: Job? = null
     private var startedWithMicFgs: Boolean = false
     private var lastAgentRunning: Boolean = false
+    private var lastRunState: AgentRunState = AgentRunState.IDLE
     private var lastNotifUpdateMs: Long = 0L
     private var lastNotifText: String = ""
+    // Freedive Phase 4 — Continuous listening & speculative planning
+    private var continuousVoice: ContinuousVoiceCoordinator? = null
+    private var continuousSilenceHandled: Boolean = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         prefs = AgentPreferences(this)
+        // Freedive Phase 6 — Enables LocalVlmClient to refresh expired ChatGPT OAuth tokens.
+        OAuthCredentialHolder.init(applicationContext)
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         // Start foreground promptly so Android 12+ never throws ForegroundServiceDidNotStartInTimeException.
         startForegroundNotification()
@@ -90,8 +107,26 @@ class FloatingOverlayService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        if (intent?.action == ACTION_TOGGLE_PAUSE) {
+            val curState = AgentOrchestrator.state.value
+            if (curState.isRunning || curState.runState == AgentRunState.PAUSED) {
+                val pausedNow = AgentOrchestrator.togglePause()
+                if (pausedNow) RealtimeLiveController.onPaused()
+                updateNotification(
+                    isRunningNow = AgentOrchestrator.state.value.isRunning,
+                    statusText = if (pausedNow) "⏸️ Paused — tap Resume to continue" else "▶️ Resuming…",
+                    force = true,
+                    paused = pausedNow
+                )
+            }
+            return START_STICKY
+        }
         if (intent?.action == ACTION_STOP_AGENT) {
             overlayMeterJob?.cancel()
+            continuousVoice?.stop(ContinuousVoiceStop.STOP_BUTTON)
+            SpeculativeVoicePlanner.cancel()
+            RealtimeLiveController.stop(RealtimeCloseReason.STOP)
+            LiveCallService.stop()
             voiceManager?.stopListening()
             geminiAudio?.cancelRecording()
             AgentOrchestrator.stopImmediately()
@@ -105,7 +140,7 @@ class FloatingOverlayService : Service() {
         return START_STICKY
     }
 
-    private fun buildNotification(isRunningNow: Boolean, statusText: String): Notification {
+    private fun buildNotification(isRunningNow: Boolean, statusText: String, paused: Boolean = false): Notification {
         val openAppIntent = Intent(this, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         }
@@ -124,12 +159,33 @@ class FloatingOverlayService : Service() {
             stopIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val title = if (isRunningNow) "LocalSkydive is running…" else "LocalSkydive Ready"
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val pauseIntent = Intent(this, FloatingOverlayService::class.java).apply {
+            action = ACTION_TOGGLE_PAUSE
+        }
+        val pausePending = PendingIntent.getService(
+            this,
+            1004,
+            pauseIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val title = when {
+            paused -> "LocalSkydive — Paused"
+            isRunningNow -> "LocalSkydive is running…"
+            else -> "LocalSkydive Ready"
+        }
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(title)
             .setContentText(statusText)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(openAppPending)
+        if (isRunningNow || paused) {
+            builder.addAction(
+                if (paused) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause,
+                if (paused) "▶️ Resume" else "⏸ Pause",
+                pausePending
+            )
+        }
+        return builder
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "🛑 Stop Agent", stopPending)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -181,9 +237,9 @@ class FloatingOverlayService : Service() {
         }
     }
 
-    private fun updateNotification(isRunningNow: Boolean, statusText: String, force: Boolean = false) {
+    private fun updateNotification(isRunningNow: Boolean, statusText: String, force: Boolean = false, paused: Boolean = false) {
         val clean = statusText.trim().ifBlank {
-            if (isRunningNow) "Running…" else "Ready to listen"
+            if (paused) "⏸️ Paused — tap Resume to continue" else if (isRunningNow) "Running…" else "Ready to listen"
         }
         val now = SystemClock.uptimeMillis()
         if (!force && (clean == lastNotifText || now - lastNotifUpdateMs < NOTIF_THROTTLE_MS)) return
@@ -191,7 +247,7 @@ class FloatingOverlayService : Service() {
         lastNotifUpdateMs = now
         try {
             val nm = getSystemService(NotificationManager::class.java) ?: return
-            nm.notify(NOTIF_ID, buildNotification(isRunningNow, clean))
+            nm.notify(NOTIF_ID, buildNotification(isRunningNow, clean, paused))
         } catch (_: Throwable) {
         }
     }
@@ -243,13 +299,49 @@ class FloatingOverlayService : Service() {
         val txtAnswer = view.findViewById<TextView>(R.id.txtOverlayAnswer)
         val btnMic = view.findViewById<TextView>(R.id.btnOverlayMic)
         val btnStop = view.findViewById<TextView>(R.id.btnOverlayStop)
+        val btnPause = view.findViewById<TextView>(R.id.btnOverlayPause)
+        val btnManual = view.findViewById<TextView>(R.id.btnOverlayManual)
         val btnClose = view.findViewById<TextView>(R.id.btnOverlayClose)
+        applyManualModeButton(btnManual)
+
+        // Freedive Phase 7 — Realtime WebSocket live feedback listener.
+        val liveUiListener = object : RealtimeLiveController.UiListener {
+            override fun onLiveState(text: String) {
+                txtBadge.text = text
+            }
+
+            override fun onLiveDelta(delta: String, accumulated: String) {
+                txtAnswer.text = "🔴 $accumulated"
+                txtAnswer.visibility = View.VISIBLE
+            }
+
+            override fun onLiveAnswer(text: String, ok: Boolean) {
+                txtAnswer.text = "🔴 $text"
+                txtAnswer.visibility = View.VISIBLE
+                AgentOrchestrator.logEvent("🔴 [Live] ${text.take(300)}")
+            }
+
+            override fun onLiveClosed(reason: RealtimeCloseReason) {
+                txtBadge.text = realtimeCloseReasonMessage(reason)
+            }
+        }
+        fun beginLiveIfEnabled() {
+            if (prefs.liveRealtimeEnabled) {
+                RealtimeLiveController.begin(this@FloatingOverlayService, liveUiListener)
+            }
+        }
 
         voiceManager = VoiceCommandManager(
             context = this,
             onListeningStateChanged = { listening ->
+                val cont = continuousVoice
                 if (listening) {
-                    txtBadge.text = "🎙️ Listening..."
+                    beginLiveIfEnabled()
+                    txtBadge.text = if (cont?.isListening == true) {
+                        "🎙️ Continuous listening…"
+                    } else {
+                        "🎙️ Listening..."
+                    }
                     btnMic.text = "🔴"
                 } else {
                     btnMic.text = "🎙️"
@@ -258,22 +350,81 @@ class FloatingOverlayService : Service() {
             },
             onPartialText = { partial ->
                 txtCommand.text = partial
+                continuousVoice?.onPartial(partial)
+                SpeculativeVoicePlanner.onPartialTranscript(this, partial)
+                RealtimeLiveController.onPartial(partial)
             },
             onFinalText = { finalCmd ->
                 txtCommand.text = finalCmd
-                val vdRunning = prefs.useVirtualDisplay && VirtualDisplayController.isActive()
-                if (!vdRunning) {
-                    overlayView?.visibility = View.GONE
+                val cont = continuousVoice
+                if (cont == null || !cont.handleFinalTranscript(finalCmd)) {
+                    SpeculativeVoicePlanner.onFinalTranscript(finalCmd)
+                    RealtimeLiveController.onFinal(finalCmd)
+                    val vdRunning = prefs.useVirtualDisplay && VirtualDisplayController.isActive()
+                    if (!vdRunning) {
+                        overlayView?.visibility = View.GONE
+                    }
+                    AgentOrchestrator.executeCommand(this, finalCmd)
+                    val contAfter = continuousVoice
+                    if (contAfter != null && contAfter.stage == ContinuousVoiceStage.RUNNING &&
+                        !AgentOrchestrator.state.value.isRunning
+                    ) {
+                        contAfter.stop(ContinuousVoiceStop.ERROR)
+                    }
                 }
-                AgentOrchestrator.executeCommand(this, finalCmd)
             },
             onError = { err ->
-                txtBadge.text = "Notice"
-                txtAnswer.text = err
-                txtAnswer.visibility = View.VISIBLE
+                val silenceHandled = continuousSilenceHandled
+                continuousSilenceHandled = false
+                val cont = continuousVoice
+                if (silenceHandled) {
+                    btnMic.text = "🎙️"
+                } else if (cont != null && cont.stage == ContinuousVoiceStage.LISTENING) {
+                    cont.stop(ContinuousVoiceStop.ERROR)
+                } else {
+                    txtBadge.text = "Notice"
+                    txtAnswer.text = err
+                    txtAnswer.visibility = View.VISIBLE
+                    applyOverlayVisibility()
+                }
+            },
+            onRecognizerSilence = {
+                val cont = continuousVoice
+                if (cont != null && cont.onRecognizerSilence()) {
+                    continuousSilenceHandled = true
+                    true
+                } else {
+                    false
+                }
+            }
+        )
+
+        continuousVoice = ContinuousVoiceCoordinator(
+            context = this,
+            scope = serviceScope,
+            mainHandler = mainHandler,
+            prefs = prefs,
+            startListening = {
+                beginLiveIfEnabled()
+                voiceManager?.startListening(
+                    prefs.speechLanguage,
+                    preferOffline = prefs.voiceMode == AgentPreferences.VOICE_ANDROID_OFFLINE
+                )
+            },
+            stopListening = { voiceManager?.stopListening() },
+            onUpdate = { _, stop, message ->
+                if (stop != ContinuousVoiceStop.NONE) {
+                    btnMic.text = "🎙️"
+                    txtAnswer.text = message
+                    txtAnswer.visibility = View.VISIBLE
+                    AgentOrchestrator.logEvent("🔇 $message")
+                } else {
+                    txtBadge.text = message
+                }
                 applyOverlayVisibility()
             }
         )
+        continuousVoice?.attach()
 
         geminiAudio = GeminiAudioTranscriber(this)
 
@@ -288,6 +439,7 @@ class FloatingOverlayService : Service() {
                 res.onSuccess { (text, ms) ->
                     txtBadge.text = "✨ Gemini Transcribe · ${ms}ms"
                     txtCommand.text = text
+                    RealtimeLiveController.onFinal(text)
                     // Hide floating bar immediately so it doesn't clutter the screen or block screenshots.
                     val vdRunning = prefs.useVirtualDisplay && VirtualDisplayController.isActive()
                     if (!vdRunning) {
@@ -329,6 +481,7 @@ class FloatingOverlayService : Service() {
                     finishOverlayGeminiRecording(ga, geminiKey)
                 } else {
                     if (ga.startRecording()) {
+                        beginLiveIfEnabled()
                         btnMic.text = "🔴"
                         applyOverlayVisibility()
                         overlayMeterJob?.cancel()
@@ -369,17 +522,29 @@ class FloatingOverlayService : Service() {
                 }
             } else {
                 val vm = voiceManager ?: return@setOnClickListener
-                if (vm.isActive()) {
+                val cont = continuousVoice
+                if (cont != null && cont.isLive) {
+                    cont.stop(ContinuousVoiceStop.STOP_BUTTON)
+                } else if (vm.isActive()) {
                     vm.stopListening()
                 } else {
                     val preferOffline = (mode == AgentPreferences.VOICE_ANDROID_OFFLINE)
-                    vm.startListening(prefs.speechLanguage, preferOffline = preferOffline)
+                    SpeculativeVoicePlanner.reset()
+                    if (cont != null && prefs.keepListeningAfterTask && cont.begin()) {
+                        // cont.begin() started listening and monitoring.
+                    } else {
+                        vm.startListening(prefs.speechLanguage, preferOffline = preferOffline)
+                    }
                 }
             }
         }
 
         btnStop.setOnClickListener {
             overlayMeterJob?.cancel()
+            continuousVoice?.stop(ContinuousVoiceStop.STOP_BUTTON)
+            SpeculativeVoicePlanner.cancel()
+            RealtimeLiveController.stop(RealtimeCloseReason.STOP)
+            LiveCallService.stop()
             voiceManager?.stopListening()
             geminiAudio?.cancelRecording()
             btnMic.text = "🎙️"
@@ -388,7 +553,32 @@ class FloatingOverlayService : Service() {
         }
 
         btnClose.setOnClickListener {
+            RealtimeLiveController.stop(RealtimeCloseReason.OVERLAY_CLOSED)
             stopSelf()
+        }
+
+        btnPause.setOnClickListener {
+            val pausedNow = AgentOrchestrator.togglePause()
+            if (pausedNow) RealtimeLiveController.onPaused()
+            btnPause.text = if (pausedNow) "▶️" else "⏸"
+            btnPause.contentDescription = getString(
+                if (pausedNow) R.string.overlay_resume_btn else R.string.overlay_pause_btn
+            )
+            txtBadge.text = if (pausedNow) "⏸️ Paused — tap Resume to continue" else "▶️ Resuming..."
+        }
+
+        btnManual.setOnClickListener {
+            prefs.manualModeWithoutModel = !prefs.manualModeWithoutModel
+            applyManualModeButton(btnManual)
+            Toast.makeText(
+                this,
+                if (prefs.manualModeWithoutModel) {
+                    "✋ Manual mode ON — e.g., Tap \"Search\" then Type \"hello\" into \"Search\""
+                } else {
+                    "✋ Manual mode OFF"
+                },
+                Toast.LENGTH_SHORT
+            ).show()
         }
 
         // Smooth dragging clamped inside screen bounds with touch-slop filtering.
@@ -457,6 +647,15 @@ class FloatingOverlayService : Service() {
         }
     }
 
+    private fun applyManualModeButton(v: TextView) {
+        val on = prefs.manualModeWithoutModel
+        val color = ContextCompat.getColor(this, if (on) R.color.accent_amber else R.color.text_secondary)
+        v.setTextColor(color)
+        v.contentDescription = getString(
+            if (on) R.string.overlay_manual_mode_on else R.string.overlay_manual_mode_btn
+        )
+    }
+
     private fun observeAgentState() {
         serviceScope.launch {
             AgentOrchestrator.state.collect { state ->
@@ -465,9 +664,18 @@ class FloatingOverlayService : Service() {
                 val txtCommand = view.findViewById<TextView>(R.id.txtOverlayCommand)
                 val txtAnswer = view.findViewById<TextView>(R.id.txtOverlayAnswer)
                 val btnStop = view.findViewById<TextView>(R.id.btnOverlayStop)
+                val btnPause = view.findViewById<TextView>(R.id.btnOverlayPause)
 
                 val runChanged = state.isRunning != lastAgentRunning
                 lastAgentRunning = state.isRunning
+                val runStateChanged = state.runState != lastRunState
+                lastRunState = state.runState
+                val paused = state.runState == AgentRunState.PAUSED
+                if (paused) RealtimeLiveController.onPaused()
+
+                if (runChanged && !state.isRunning && state.runState == AgentRunState.IDLE) {
+                    continuousVoice?.onAgentFinished(state.statusBadge, state.answerText)
+                }
 
                 // Auto-hide during main-screen agent runs so screenshots stay completely unpolluted.
                 applyOverlayVisibility()
@@ -482,17 +690,27 @@ class FloatingOverlayService : Service() {
                 } else {
                     txtAnswer.visibility = View.GONE
                 }
-                btnStop.visibility = if (state.isRunning) View.VISIBLE else View.GONE
+                val showRunControls = state.isRunning || paused
+                btnStop.visibility = if (showRunControls) View.VISIBLE else View.GONE
+                btnPause.visibility = if (showRunControls) View.VISIBLE else View.GONE
+                btnPause.text = if (paused) "▶️" else "⏸"
+                btnPause.contentDescription = getString(
+                    if (paused) R.string.overlay_resume_btn else R.string.overlay_pause_btn
+                )
+                if (paused) {
+                    txtBadge.text = "⏸️ Paused — tap Resume to continue"
+                }
 
                 // Surface live status in the ongoing shade notification while bar is hidden,
                 // without re-posting on routine per-step ("خطوة N") / latency ticks that trigger
                 // continuous com.android.systemui accessibility events during LLM thinking.
                 val notifText = when {
+                    paused -> "⏸️ Paused — tap Resume to continue"
                     state.isRunning -> stableRunningNotifText(state.statusBadge)
                     state.answerText.isNotBlank() -> state.answerText.take(100)
                     else -> "Floating bar ready — tap mic and speak."
                 }
-                updateNotification(state.isRunning, notifText, force = runChanged)
+                updateNotification(state.isRunning, notifText, force = runChanged || runStateChanged, paused = paused)
 
                 if (runChanged) {
                     SkydiveWidgetProvider.refreshAll(
@@ -526,6 +744,9 @@ class FloatingOverlayService : Service() {
         }
         temporarilyHidden = false
         overlayMeterJob?.cancel()
+        continuousVoice?.detach()
+        SpeculativeVoicePlanner.cancel()
+        RealtimeLiveController.stop(RealtimeCloseReason.OVERLAY_CLOSED)
         voiceManager?.stopListening()
         geminiAudio?.cancelRecording()
         serviceScope.cancel()
@@ -547,6 +768,7 @@ class FloatingOverlayService : Service() {
 
     companion object {
         const val ACTION_STOP_AGENT = "com.localskydive.agent.ACTION_STOP_AGENT"
+        const val ACTION_TOGGLE_PAUSE = "com.localskydive.agent.ACTION_TOGGLE_PAUSE"
         private const val CHANNEL_ID = "local_skydive_overlay"
         private const val NOTIF_ID = 1001
         private const val NOTIF_THROTTLE_MS = 1500L

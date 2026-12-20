@@ -46,6 +46,29 @@
 - **Smart Manual Handoff:** Pauses automatically for OTPs, passwords, or CAPTCHAs and lets you resume with one tap.
 - **Floating Bar, Home Screen Widget & Quick Settings Tile:** Auto-hides during execution and restores when done.
 
+### 8. Assistant UX, Offline Tools, Live Ink, OAuth & Realtime Sessions *(ported from Freedive, MIT)*
+- **Instant Offline Local Tools (`localtools/`):** Zero-token math (`LocalMathEngine`), unit conversion (`LocalUnitConverter`), and world clock / timezone meeting conversion (`LocalWorldClock`) wired into `FastPathRouter` and exposed in the system text selection menu (`ACTION_PROCESS_TEXT` via `TextSelectionActivity`). Supports English & Arabic input formats.
+- **Default Digital Assistant (`assistant/`):** Register LocalSkydive as Android's default digital assistant (`VoiceInteractionService`) to launch the floating bar with the power button or corner swipe.
+- **Accessibility Upgrades:** API 32+ guarded Native Drag (`ACTION_DRAG_START` / `ACTION_DRAG_DROP` with path fallback) and API 33+ guarded `InputConnection` search submission (`IME_ACTION_SEARCH` with SHA-256 freshness validation).
+- **Floating Overlays (`overlay/`):**
+  - **Smart Floating Answer Card (`FloatingAnswerOverlay`):** Draggable card with `AnswerPlacementEngine` anchor/keyboard avoidance, copy/speak controls, and scoped "Ask a follow-up…" input.
+  - **Pointer Mode (`point_to_element` / `PointerOverlay`):** Highlights an element with an animated arrow and halo without tapping.
+  - **Email Draft Card (`draft_email` / `EmailDraftOverlay`):** Plain-text draft card with **Copy** and **Open in mail app** (`mailto:` with empty recipient — never sends automatically).
+- **Control & Safety (`Pause/Resume`, `StepReview`, `Manual Mode`):**
+  - **Pause / Resume (`AgentRunState.PAUSED`):** Suspend screenshots/planning/network mid-run from the floating bar or notification; resumes with a fresh screen capture.
+  - **Step Review (`StepReviewPolicy` + `StepReviewOverlay`):** `QUICK` (mutating actions) or `STRICT` (every interactive step) "Allow once" confirmation bar with 25-second timeout and automatic invalidation on window/target change.
+  - **Offline Manual Mode (`ManualCommandParser` + `ManualSafetyGate`):** Chain up to 6 offline commands (`Tap`, `Type`, `Scroll until`, `Point to`) with `0` tokens and automatic stop on app/window change.
+- **Voice Continuity (`ContinuousVoiceSession` & `SpeculativePlanner`):**
+  - **Keep Listening After Task** *(off by default)*: Automatically reopens the mic after verified completion and TTS playback, stopping on "stop listening", Stop button, 2-minute silence, OTP handoff, screen lock, or app switch.
+  - **Plan While Listening** *(off by default)*: Text-only speculative first-step request after 240ms partial transcript stability.
+- **Live Streaming Ink (`ink/`):** `draw_ink` tool with optional SSE streaming preview onto a floating ink canvas (`InkOverlayView` + `InkOverlayController`), PNG export to `Pictures/LocalSkydive/` via `MediaStore`, and guarded drawing onto an open app canvas with explicit stroke-count approval and per-stroke window checks.
+- **Browser OAuth & Gemini Nano (`auth/`, `GeminiNanoClient`):**
+  - PKCE loopback OAuth (`OAuthLoopbackService` `shortService`) for **ChatGPT Responses API** (`store=false`, SSE, RSA JWKS `id_token` verification) and **OpenRouter** temporary keys, encrypted via `SecurePrefs`.
+  - **Gemini Nano** on-device system model support via ML Kit (`com.google.mlkit:genai-prompt:1.0.0`).
+- **Live & Realtime Sessions (`live/`):**
+  - **Realtime WebSocket (`RealtimeWsClient`):** Streams partial transcripts, UI tree text, and change-only thumbnails to `gpt-realtime` *(off by default)*.
+  - **WebRTC Live Calls (`WebRtcLiveSession` + `LiveCallService`):** Explicit per-call `MediaProjection` + microphone consent, bidirectional audio/video with `gpt-live-1.2` (`io.github.webrtc-sdk:android:150.7871.10`), barge-in interruption, and auto-stop after 10 minutes, screen lock, or permission/model change *(off by default)*.
+
 ---
 
 ## 🏗️ Project Structure
@@ -54,22 +77,28 @@
 app/src/main/
 ├── java/com/localskydive/agent/
 │   ├── MainActivity.kt              # 3-tab dark UI (Answers, Logs, Settings)
-│   ├── accessibility/               # Accessibility service, SoM, DeepReading, gestures
+│   ├── accessibility/               # Accessibility service, SoM, DeepReading, gestures, Native Drag, IME search
+│   ├── assistant/                   # Default Digital Assistant (VoiceInteractionService)
+│   ├── auth/                        # Browser OAuth PKCE (ChatGPT Responses & OpenRouter) + loopback service
 │   ├── config/                      # AgentPreferences & Android KeyStore SecurePrefs
-│   ├── engine/                      # AgentOrchestrator, LocalVlmClient, Decision2, llama-server
+│   ├── engine/                      # AgentOrchestrator, LocalVlmClient, GeminiNano, StepReview, Manual, Speculative
+│   ├── ink/                         # Streaming ink model, SSE parser, floating canvas & PNG export
+│   ├── live/                        # OpenAI Realtime WebSocket & WebRTC Live Call Service
+│   ├── localtools/                  # Offline math, unit conversion, world clock, PROCESS_TEXT helper
 │   ├── mcp/                         # Local MCP JSON-RPC server & External MCP client
 │   ├── memory/                      # Two-tier SkillMemory, SKILL.md codec, LongTermMemory, TaskLedger
 │   ├── models/                      # ModelCatalog (7 presets) & resumable HuggingFace downloader
-│   ├── overlay/                     # Floating assistant bar & live tap/annotation overlays
+│   ├── overlay/                     # Floating bar, answer card, pointer, email draft, step review overlays
 │   ├── safety/                      # SafetyGuard & PromptInjectionSanitizer
 │   ├── tile/                        # Quick Settings Tile
-│   ├── tools/                       # AndroidToolBox, ShizukuBridge, NotificationListener
-│   ├── ui/                          # Interactive ItemPicker & Manual Handoff bridge
+│   ├── tools/                       # AndroidToolBox, ShizukuBridge, NotificationListener, EmailDraftParser
+│   ├── ui/                          # Interactive ItemPicker, Manual Handoff bridge, TextSelectionActivity
 │   ├── virtualdisplay/              # Background Virtual Display controller (via Shizuku)
-│   ├── voice/                       # Gemini Audio Transcribe (Auto-VAD), Gemini TTS & Android TTS
+│   ├── voice/                       # Gemini Audio (Auto-VAD), TTS, ContinuousVoiceCoordinator
 │   └── widget/                      # Home Screen Widget
+├── java/org/webrtc/                 # Custom WebRTC video encoder helpers for Live Sessions
 ├── jniLibs/arm64-v8a/               # Prebuilt llama.cpp + Qualcomm Hexagon NPU / OpenCL libraries
-└── res/                             # Adaptive launcher icon, dark Material UI layouts, strings
+└── res/                             # Adaptive launcher icon, dark Material UI layouts, strings, assistant xml
 ```
 
 ---
@@ -115,6 +144,10 @@ The APK will be generated at:
 > **Note on Native Libraries:** `app/src/main/jniLibs/arm64-v8a/` bundles prebuilt `llama.cpp` and Qualcomm Hexagon HTP shared libraries (`*.so`). If you fork or host this repository, consider tracking `*.so` files with **Git LFS** or attaching them as release artifacts.
 
 ---
+
+## 🙏 Acknowledgments
+
+- Features from **Assistant UX, Offline Local Tools, Floating Answer Card, Pointer Mode, Email Draft Card, Pause/Resume, Step Review, Manual Chained Commands, Continuous Voice / Speculative Planning, Streaming Ink Canvas, Browser OAuth (ChatGPT Responses & OpenRouter), Gemini Nano integration, Realtime WebSocket, and WebRTC Live Sessions** were adapted from **[LarryWg/freedive](https://github.com/LarryWg/freedive)** under the **MIT License**.
 
 ## 📄 License
 

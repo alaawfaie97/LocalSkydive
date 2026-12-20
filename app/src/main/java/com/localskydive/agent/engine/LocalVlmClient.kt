@@ -1,9 +1,17 @@
 package com.localskydive.agent.engine
 
 import com.localskydive.agent.accessibility.ScreenSnapshot
+import com.localskydive.agent.auth.ChatGptResponses
+import com.localskydive.agent.auth.ChatGptResponsesTransport
+import com.localskydive.agent.auth.OAuthCredentialHolder
+import com.localskydive.agent.ink.InkDrawing
+import com.localskydive.agent.ink.InkSse
+import com.localskydive.agent.ink.InkStreamParser
+import com.localskydive.agent.ink.InkStroke
+import com.localskydive.agent.ink.InkStrokeSink
+import com.localskydive.agent.safety.PromptInjectionSanitizer
 import com.localskydive.agent.accessibility.StateSummary
 import com.localskydive.agent.memory.SkillMemoryStore
-import com.localskydive.agent.safety.PromptInjectionSanitizer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -107,6 +115,14 @@ sealed class VlmAction {
         val rawSpec: String = "",
         val reason: String = ""
     ) : VlmAction()
+
+    // Freedive Phase 5 — Original ink stroke illustration on floating ink page (Pip Ink) or external canvas
+    data class DrawInk(
+        val drawing: InkDrawing,
+        val canvas: Boolean = false,
+        val canvasRect: List<Float> = emptyList(),
+        val reason: String = ""
+    ) : VlmAction()
     data class PressKey(val key: String, val reason: String = "") : VlmAction()
     data class Type(
         val text: String,
@@ -149,6 +165,21 @@ sealed class VlmAction {
         val durationMs: Long = 2500L,
         val reason: String = ""
     ) : VlmAction()
+
+    // Freedive Phase 2 — Animated pointer without tapping (point_to_element)
+    data class PointToElement(
+        val index: Int = -1,
+        val query: String = "",
+        val durationMs: Long = 4_000L,
+        val reason: String = ""
+    ) : VlmAction()
+
+    // Freedive Phase 2 — Plain-text email draft card (mailto: with empty recipient — never auto-sends)
+    data class DraftEmail(
+        val subject: String,
+        val body: String,
+        val reason: String = ""
+    ) : VlmAction()
     data class Back(val reason: String) : VlmAction()
     data class Home(val reason: String) : VlmAction()
 
@@ -186,7 +217,7 @@ sealed class VlmAction {
     data class GetNotifications(val filterPkg: String, val reason: String) : VlmAction()
 
     // Terminal states
-    data class Answer(val text: String) : VlmAction()
+    data class Answer(val text: String, val anchor: Int = -1) : VlmAction()
     data class Done(val text: String) : VlmAction()
     data class Error(val message: String) : VlmAction()
 }
@@ -307,6 +338,10 @@ class LocalVlmClient {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val openCodeSessionId = UUID.randomUUID().toString()
 
+    // Freedive Phase 6 — ChatGPT Responses (OAuth) transport and Gemini Nano (ML Kit) client
+    private val chatGptTransport by lazy { ChatGptResponsesTransport() }
+    private val nanoClient by lazy { GeminiNanoClient() }
+
     private fun buildChatEndpoint(baseUrl: String): String {
         val clean = baseUrl.trim().trimEnd('/')
         return when {
@@ -420,6 +455,179 @@ class LocalVlmClient {
         )
     }
 
+    // ===== Freedive Phase 5 — Optional SSE streaming for draw_ink =====
+
+    private data class StreamChatOutcome(
+        val code: Int,
+        val elapsedMs: Long,
+        val notice: String = "",
+        val content: String = "",
+        val previewStrokes: List<InkStroke> = emptyList(),
+        val outputTokens: Int = 0,
+        val truncated: Boolean = false,
+        val streamError: String = ""
+    )
+
+    private fun postChatStreamingWithFallback(
+        endpoint: String,
+        baseUrl: String,
+        apiKey: String,
+        spec: ThinkingPolicy.ThinkingSpec,
+        sink: InkStrokeSink,
+        buildPayload: (String?, Boolean) -> JSONObject
+    ): StreamChatOutcome {
+        val started = System.currentTimeMillis()
+        val primary = if (spec.provider == ThinkingPolicy.Provider.LOCAL) null else spec.effort
+        val candidates = mutableListOf<Pair<String?, Boolean>>()
+        if (primary != null) {
+            candidates.add(primary to true)
+            ThinkingPolicy.retryEfforts(spec.provider, primary).forEach { next ->
+                candidates.add(next to (next != null))
+            }
+        } else {
+            candidates.add(null to false)
+        }
+        var pendingNotice = ""
+        for ((idx, candidate) in candidates.withIndex()) {
+            val (effort, includeField) = candidate
+            val payload = buildPayload(effort, includeField).put("stream", true)
+            val request = Request.Builder()
+                .url(endpoint)
+                .applyAuth(apiKey, baseUrl)
+                .header("Accept", "text/event-stream, application/json")
+                .post(payload.toString().toRequestBody(jsonMediaType))
+                .build()
+            val outcome: StreamChatOutcome = try {
+                client.newCall(request).execute().use { resp ->
+                    val code = resp.code
+                    val elapsed = System.currentTimeMillis() - started
+                    if (code !in 200..299) {
+                        val errBody = try {
+                            resp.body?.string().orEmpty()
+                        } catch (_: Exception) {
+                            ""
+                        }
+                        return@use StreamChatOutcome(
+                            code = code, elapsedMs = elapsed, notice = pendingNotice, streamError = errBody.take(300)
+                        )
+                    }
+                    val contentType = resp.header("Content-Type").orEmpty().lowercase()
+                    val body = resp.body
+                    if (body != null && contentType.contains("event-stream")) {
+                        readInkSseResponse(body.source(), sink, started)
+                    } else {
+                        parseNonStreamInkResponse(body?.string().orEmpty(), sink, started)
+                    }
+                }
+            } catch (e: Exception) {
+                StreamChatOutcome(
+                    code = 0, elapsedMs = System.currentTimeMillis() - started,
+                    notice = pendingNotice, streamError = "${e.javaClass.simpleName}: ${e.message}"
+                )
+            }
+            if (outcome.code !in 200..299 && outcome.code != 0 && idx < candidates.lastIndex) {
+                val next = candidates[idx + 1]
+                pendingNotice = if (next.second && next.first != null) {
+                    "⚠️ Provider rejected reasoning_effort=${effort ?: "?"} — retried with ${next.first}"
+                } else {
+                    "⚠️ Provider does not support reasoning_effort — retried without it"
+                }
+                continue
+            }
+            return outcome.copy(notice = outcome.notice.ifBlank { pendingNotice })
+        }
+        return StreamChatOutcome(
+            code = 0, elapsedMs = System.currentTimeMillis() - started,
+            notice = pendingNotice, streamError = "no candidates"
+        )
+    }
+
+    private fun readInkSseResponse(
+        source: okio.BufferedSource,
+        sink: InkStrokeSink,
+        started: Long
+    ): StreamChatOutcome {
+        val content = StringBuilder()
+        val parser = InkStreamParser(sink)
+        var finishReason = ""
+        var outputTokens = 0
+        var doneSeen = false
+        var streamError = ""
+        try {
+            while (true) {
+                val line = source.readUtf8Line() ?: break
+                val data = InkSse.dataOf(line) ?: continue
+                if (InkSse.isDone(data)) {
+                    doneSeen = true
+                    break
+                }
+                val fr = InkSse.finishReason(data)
+                if (!fr.isNullOrBlank()) finishReason = fr
+                val tokens = InkSse.completionTokens(data)
+                if (tokens > 0) outputTokens = tokens
+                val delta = InkSse.deltaContent(data)
+                if (!delta.isNullOrEmpty()) {
+                    if (content.length + delta.length > InkStreamParser.MAX_REPLY_CHARS) {
+                        streamError = "Response exceeded max allowed length (${InkStreamParser.MAX_REPLY_CHARS} chars)"
+                        break
+                    }
+                    content.append(delta)
+                    parser.feed(delta)
+                }
+            }
+        } catch (e: Exception) {
+            streamError = "Stream interrupted: ${e.javaClass.simpleName}: ${e.message}"
+        }
+        if (streamError.isBlank() && finishReason.isBlank() && !doneSeen) {
+            streamError = "Stream ended prematurely (missing finish_reason or [DONE])"
+        }
+        return StreamChatOutcome(
+            code = 200,
+            elapsedMs = System.currentTimeMillis() - started,
+            content = content.toString(),
+            previewStrokes = parser.previewStrokes,
+            outputTokens = outputTokens,
+            truncated = finishReason.equals("length", ignoreCase = true),
+            streamError = streamError
+        )
+    }
+
+    private fun parseNonStreamInkResponse(raw: String, sink: InkStrokeSink, started: Long): StreamChatOutcome {
+        return try {
+            val root = JSONObject(raw)
+            val choice = root.getJSONArray("choices").getJSONObject(0)
+            val fr = choice.optString("finish_reason", "")
+            val content = choice.getJSONObject("message").optString("content", "").trim()
+            val usageTokens = root.optJSONObject("usage")?.optInt("completion_tokens", 0) ?: 0
+            val parser = InkStreamParser(sink)
+            if (content.length in 1..InkStreamParser.MAX_REPLY_CHARS) parser.feed(content)
+            StreamChatOutcome(
+                code = 200,
+                elapsedMs = System.currentTimeMillis() - started,
+                content = content,
+                previewStrokes = parser.previewStrokes,
+                outputTokens = usageTokens,
+                truncated = fr.equals("length", ignoreCase = true),
+                streamError = if (content.isBlank()) "Empty response from provider" else ""
+            )
+        } catch (e: Exception) {
+            StreamChatOutcome(
+                code = 200, elapsedMs = System.currentTimeMillis() - started,
+                streamError = "Invalid response: ${e.javaClass.simpleName}: ${e.message}"
+            )
+        }
+    }
+
+    private fun validateStreamedInk(parsed: VlmAction, preview: List<InkStroke>): VlmAction {
+        if (preview.isEmpty()) return parsed
+        return when (parsed) {
+            is VlmAction.DrawInk -> if (parsed.drawing.matchesPreview(preview)) parsed
+            else VlmAction.Error("Drawing changed during streaming — return only the complete draw_ink JSON with identical strokes")
+            is VlmAction.Error -> parsed
+            else -> VlmAction.Error("Drawing changed during streaming — return only draw_ink JSON with no other actions")
+        }
+    }
+
     private fun Request.Builder.applyAuth(apiKey: String, baseUrl: String = ""): Request.Builder {
         if (apiKey.isNotBlank()) {
             header("Authorization", "Bearer $apiKey")
@@ -435,6 +643,31 @@ class LocalVlmClient {
         apiKey: String = ""
     ): ModelsFetchResult = withContext(Dispatchers.IO) {
         val start = System.currentTimeMillis()
+
+        // Freedive Phase 6 — Gemini Nano (system model via ML Kit)
+        if (NanoPolicy.isNanoTarget(baseUrl, "")) {
+            val availability = nanoClient.checkAvailability()
+            return@withContext if (availability == NanoAvailability.READY) {
+                ModelsFetchResult(true, listOf(NanoPolicy.MODEL_NAME), "💫 Gemini Nano (system model) ready ✅ — no GGUF required")
+            } else {
+                ModelsFetchResult(false, emptyList(), NanoPolicy.availabilityMessage(availability))
+            }
+        }
+        // Freedive Phase 6 — ChatGPT Responses (OAuth)
+        if (ChatGptResponses.isResponsesBase(baseUrl)) {
+            val bearer = OAuthCredentialHolder.chatGptBearer(apiKey)
+            if (bearer.isBlank()) {
+                return@withContext ModelsFetchResult(false, emptyList(), "Not signed in to ChatGPT — tap \"Sign in with ChatGPT\" in Settings")
+            }
+            val catalog = chatGptTransport.listModels(bearer)
+            val ms = System.currentTimeMillis() - start
+            return@withContext if (catalog.error.isBlank()) {
+                ModelsFetchResult(true, catalog.models.map { it.id }, "Fetched ${catalog.models.size} models from ChatGPT account ✅ (${ms}ms)")
+            } else {
+                ModelsFetchResult(false, emptyList(), "Failed to fetch ChatGPT models (${ms}ms): ${catalog.error}")
+            }
+        }
+
         val isGeminiUrl = baseUrl.contains("generativelanguage.googleapis.com", ignoreCase = true)
 
         // For Google Gemini API, use native /v1beta/models so ALL Gemini 4 / 3.x models show up reliably!
@@ -513,6 +746,30 @@ class LocalVlmClient {
         apiKey: String = "",
         isExternal: Boolean = false
     ): HealthCheckResult = withContext(Dispatchers.IO) {
+        if (NanoPolicy.isNanoTarget(baseUrl, "")) {
+            val start = System.currentTimeMillis()
+            val availability = nanoClient.checkAvailability()
+            val ms = System.currentTimeMillis() - start
+            return@withContext HealthCheckResult(
+                availability == NanoAvailability.READY,
+                ms,
+                if (availability == NanoAvailability.READY) "💫 Gemini Nano ready ✅ (${ms}ms)" else NanoPolicy.availabilityMessage(availability)
+            )
+        }
+        if (ChatGptResponses.isResponsesBase(baseUrl)) {
+            val start = System.currentTimeMillis()
+            val bearer = OAuthCredentialHolder.chatGptBearer(apiKey)
+            if (bearer.isBlank()) {
+                return@withContext HealthCheckResult(false, System.currentTimeMillis() - start, "Not signed in to ChatGPT")
+            }
+            val catalog = chatGptTransport.listModels(bearer)
+            val ms = System.currentTimeMillis() - start
+            return@withContext HealthCheckResult(
+                catalog.error.isBlank(),
+                ms,
+                if (catalog.error.isBlank()) "ChatGPT Responses connected ✅ (${catalog.models.size} models · ${ms}ms)" else catalog.error
+            )
+        }
         if (isExternal && baseUrl.contains("generativelanguage.googleapis.com", ignoreCase = true)) {
             val start = System.currentTimeMillis()
             val modelsRes = fetchAvailableModels(baseUrl, apiKey)
@@ -595,6 +852,124 @@ class LocalVlmClient {
         }
     }
 
+    /** Freedive Phase 6 — Gemini Nano (ML Kit system model): text/UI-tree prompt, no GGUF/network. */
+    private suspend fun decideWithGeminiNano(
+        userGoal: String,
+        snapshot: ScreenSnapshot,
+        history: List<String>,
+        sanitizePromptInjection: Boolean
+    ): VlmResponse {
+        val started = System.currentTimeMillis()
+        val availability = nanoClient.checkAvailability()
+        if (availability != NanoAvailability.READY) {
+            return VlmResponse(
+                action = VlmAction.Error(NanoPolicy.availabilityMessage(availability)),
+                timings = VlmTimings(totalMs = System.currentTimeMillis() - started)
+            )
+        }
+        val tree = snapshot.toCompactPromptText(
+            maxElements = 50,
+            sanitizePromptInjection = sanitizePromptInjection,
+            includeDeepFields = false,
+            readingOrderSort = false
+        )
+        val recent = history.takeLast(2).joinToString("\n").take(400)
+        val prompt = NanoPolicy.buildActionPrompt(userGoal, tree, recent)
+        val gen = nanoClient.generate(prompt, maxOutputTokens = NanoPolicy.MAX_OUTPUT_TOKENS)
+        val elapsed = System.currentTimeMillis() - started
+        if (gen.error != NanoGenerationError.NONE) {
+            return VlmResponse(
+                action = VlmAction.Error(NanoPolicy.errorMessage(gen.error, gen.detail)),
+                timings = VlmTimings(totalMs = elapsed)
+            )
+        }
+        val parsed = parseActionJson(gen.text, snapshot.screenWidth, snapshot.screenHeight, strictJsonMode = false)
+        return VlmResponse(
+            action = parsed,
+            timings = VlmTimings(totalMs = elapsed),
+            rawOutput = gen.text.take(300)
+        )
+    }
+
+    /** Freedive Phase 6 — ChatGPT Responses (OAuth): POST /v1/responses with store=false & SSE. */
+    private fun decideWithChatGptResponses(
+        baseUrl: String,
+        modelName: String,
+        apiKey: String,
+        systemPrompt: String,
+        userText: String,
+        screenshotBase64: String?,
+        thinkingSpec: ThinkingPolicy.ThinkingSpec,
+        inkSink: InkStrokeSink?,
+        drawingGoal: Boolean,
+        snapshot: ScreenSnapshot,
+        strictJsonMode: Boolean,
+        start: Long
+    ): VlmResponse {
+        val endpoint = ChatGptResponses.endpointFor(baseUrl)
+        val bearer = OAuthCredentialHolder.chatGptBearer(apiKey)
+        if (bearer.isBlank()) {
+            return VlmResponse(
+                action = VlmAction.Error("ChatGPT session not signed in or expired — tap \"Sign in with ChatGPT\" in Settings"),
+                timings = VlmTimings(totalMs = System.currentTimeMillis() - start)
+            )
+        }
+        val effort = thinkingSpec.effort?.takeIf { it in ChatGptResponses.ALLOWED_EFFORTS }
+        val inkParser = if (drawingGoal && inkSink != null) InkStreamParser(inkSink) else null
+        val onDelta: ((String) -> Unit)? = inkParser?.let { parser -> { delta: String -> parser.feed(delta) } }
+        var body = chatGptTransport.buildBody(
+            model = modelName,
+            instructions = systemPrompt,
+            inputText = userText,
+            imageBase64 = screenshotBase64,
+            stream = true,
+            effort = effort
+        )
+        var reply = chatGptTransport.execute(endpoint, bearer, body, onDelta)
+        if (reply.httpCode == 400 && effort != null) {
+            body = chatGptTransport.buildBody(
+                model = modelName,
+                instructions = systemPrompt,
+                inputText = userText,
+                imageBase64 = screenshotBase64,
+                stream = true,
+                effort = null
+            )
+            reply = chatGptTransport.execute(endpoint, bearer, body, onDelta)
+                .copy(notice = "⚠️ Provider rejected reasoning.effort — retried without it")
+        }
+        val elapsed = reply.elapsedMs.takeIf { it > 0 } ?: (System.currentTimeMillis() - start)
+        if (reply.error.isNotBlank()) {
+            val message = if (reply.notice.isNotBlank()) "${reply.notice} · ${reply.error}" else reply.error
+            return VlmResponse(
+                action = VlmAction.Error(message),
+                timings = VlmTimings(
+                    totalMs = elapsed,
+                    promptTokens = reply.promptTokens,
+                    predictedTokens = reply.outputTokens
+                ),
+                rawOutput = reply.error.take(300),
+                thinkingNotice = reply.notice
+            )
+        }
+        val timings = VlmTimings(
+            totalMs = elapsed,
+            promptTokens = reply.promptTokens,
+            predictedTokens = reply.outputTokens,
+            predictedMs = elapsed.toDouble(),
+            tokensPerSec = if (elapsed > 0 && reply.outputTokens > 0) reply.outputTokens * 1000.0 / elapsed else 0.0
+        )
+        val parsedRaw = parseActionJson(reply.text, snapshot.screenWidth, snapshot.screenHeight, strictJsonMode)
+        val preview = inkParser?.previewStrokes ?: emptyList()
+        val parsed = validateStreamedInk(parsedRaw, preview)
+        return VlmResponse(
+            action = parsed,
+            timings = timings,
+            rawOutput = reply.text.take(300),
+            thinkingNotice = reply.notice
+        )
+    }
+
     suspend fun decideNextAction(
         baseUrl: String,
         modelName: String,
@@ -614,8 +989,12 @@ class LocalVlmClient {
         lastActionFeedback: String = "",
         zoomNotice: String = "",
         stepSummaries: List<String> = emptyList(),
-        deepReadEnabled: Boolean = true
+        deepReadEnabled: Boolean = true,
+        inkSink: InkStrokeSink? = null
     ): VlmResponse = withContext(Dispatchers.IO) {
+        if (NanoPolicy.isNanoTarget(baseUrl, modelName)) {
+            return@withContext decideWithGeminiNano(userGoal, snapshot, history, sanitizePromptInjection)
+        }
         val endpoint = buildChatEndpoint(baseUrl)
         val start = System.currentTimeMillis()
 
@@ -670,6 +1049,7 @@ GUI Actions (screenshot has red badges [0],[1],[2]... over clickable icons/butto
 - {"action":"tap","x":500,"y":500,"label":"optional","reason":"..."} (0..1000 coords, ONLY if target has no red badge)
 - {"action":"long_press","index":12,"duration_ms":650,"reason":"..."} (or x,y — context menus/selection)
 - {"action":"drag","from":[200,700],"to":[200,200],"duration_ms":450,"reason":"..."} (sliders, reordering, swipes)
+- {"action":"draw_ink","strokes":[[color,width,x,y,x,y,...],...],"reason":"..."} (draws an ORIGINAL illustration as smooth pen strokes on LocalSkydive's own floating ink page — shown live while streaming: 8 colours 0 ink 1 coral 2 gold 3 green 4 blue 5 purple 6 pink 7 white; width 1..8; integer coords 0..100 (x right, y down); 1..${InkDrawing.MAX_STROKES} strokes, 2..${InkDrawing.MAX_POINTS_PER_STROKE} points per stroke, <=${InkDrawing.MAX_POINTS} points total; Save exports PNG to Pictures/LocalSkydive. Add "target":"canvas" ONLY to draw inside the open drawing app canvas (verifies unobstructed area, asks user approval, re-checks window before every stroke); optional "canvas_rect":[left,top,right,bottom] in 0..1000. Keep "action" first and "strokes" second so the live preview can stream.)
 - {"action":"type","text":"...","clear_first":false,"press_enter":false,"reason":"..."}
 - {"action":"press_key","key":"enter|tab|backspace|delete|ctrl+a|left|right|up|down|back|home|recents|notifications|quick_settings","reason":"..."} (tab ONLY moves focus — never submits!)
 - {"action":"scroll","direction":"down|up|left|right","reason":"..."}
@@ -678,9 +1058,11 @@ GUI Actions (screenshot has red badges [0],[1],[2]... over clickable icons/butto
 - {"action":"find_element","query":"...","reason":"..."} (fuzzy Arabic/English search across ALL windows before blind scrolling)
 - {"action":"zoom_inspect","region":"top|bottom|center|upper_left|upper_right|lower_left|lower_right","reason":"..."} (OR left,top,right,bottom 0..1000 — sharp high-res crop for tiny/unlabeled icons!)
 - {"action":"annotate","left":100,"top":200,"right":900,"bottom":320,"label":"...","clear":false,"reason":"..."} | {"action":"announce","text":"...","reason":"..."} (visual highlight/status pill for user)
+- {"action":"point_to_element","index":12,"duration_ms":4000,"reason":"..."} (POINTS ONLY — draws an animated pointer + glowing halo + label on element [i] without tapping; use for "where is...?" / "show me..." questions. Prefer red-badge "index"; fallback "query":"visible text".)
+- {"action":"draft_email","subject":"...","body":"...","reason":"..."} (composes a plain-text email DRAFT in a floating card with Copy and Open in mail app via mailto: with an EMPTY recipient — never sends automatically. subject <=96 chars, body <=1200 chars, NO To/Cc/Bcc/Subject header lines.)
 - {"action":"back","reason":"..."} or {"action":"home","reason":"..."}$profileOpenLine
 Finish:
-- {"action":"answer","text":"reply in user's language"} or {"action":"done","text":"short summary in user's language"}
+- {"action":"answer","text":"reply in user's language","anchor":12} (optional "anchor" = SoM index of the on-screen element the answer refers to so the floating card avoids covering it) or {"action":"done","text":"short summary in user's language"}
 Rules:
 1) Check "Last action result" EVERY turn! If it says UNCHANGED / no change, NEVER repeat the same dead tap — try clickable parent/label, find_element, zoom_inspect, long_press, or scroll/back. Never claim "done"/«تم» for a screen task when every GUI action reported UNCHANGED — re-read and verify the goal state first.
 2) NEVER oscillate scroll(down)/scroll(up). Use scroll_to_text or find_element when searching for a named item.
@@ -780,23 +1162,79 @@ Rules:
 
         val thinkingSpec = ThinkingPolicy.plan(baseUrl, modelName, isExternal, thinkingLevelId)
         val isGemini = thinkingSpec.provider == ThinkingPolicy.Provider.GEMINI
+        val inkDrawingGoal = isInkDrawingGoal(userGoal)
+
+        // Freedive Phase 6 — ChatGPT Responses (OAuth): POST /responses SSE (store=false)
+        if (ChatGptResponses.isResponsesBase(baseUrl)) {
+            return@withContext decideWithChatGptResponses(
+                baseUrl = baseUrl,
+                modelName = modelName,
+                apiKey = apiKey,
+                systemPrompt = systemPrompt,
+                userText = userText,
+                screenshotBase64 = if (includeImg) screenshotBase64 else null,
+                thinkingSpec = thinkingSpec,
+                inkSink = inkSink,
+                drawingGoal = inkDrawingGoal,
+                snapshot = snapshot,
+                strictJsonMode = strictJsonMode,
+                start = start
+            )
+        }
+
+        val buildPayload: (String?, Boolean) -> JSONObject = { effort, includeField ->
+            JSONObject().apply {
+                put("model", modelName)
+                put("messages", messages)
+                put("max_tokens", if (isExternal) 4096 else if (inkDrawingGoal) 1536 else 256)
+                if (!isGemini) {
+                    put("temperature", 0.1)
+                }
+                if (!isExternal) {
+                    put("cache_prompt", true)
+                    put("slot_id", 0)
+                }
+                putThinkingFields(this, thinkingSpec, effort, includeField)
+            }
+        }
+        val streamInk = inkDrawingGoal && isExternal && inkSink != null
 
         try {
-            val outcome = postChatWithThinkingFallback(endpoint, baseUrl, apiKey, thinkingSpec) { effort, includeField ->
-                JSONObject().apply {
-                    put("model", modelName)
-                    put("messages", messages)
-                    put("max_tokens", if (isExternal) 4096 else 256)
-                    if (!isGemini) {
-                        put("temperature", 0.1)
-                    }
-                    if (!isExternal) {
-                        put("cache_prompt", true)
-                        put("slot_id", 0)
-                    }
-                    putThinkingFields(this, thinkingSpec, effort, includeField)
+            // Freedive Phase 5 — Optional SSE streaming for draw_ink
+            if (streamInk) {
+                val streamOut = postChatStreamingWithFallback(endpoint, baseUrl, apiKey, thinkingSpec, inkSink!!, buildPayload)
+                if (streamOut.code in 200..299 && streamOut.streamError.isBlank()) {
+                    val elapsed = streamOut.elapsedMs
+                    val timing = VlmTimings(
+                        totalMs = elapsed,
+                        predictedTokens = streamOut.outputTokens,
+                        predictedMs = elapsed.toDouble(),
+                        tokensPerSec = if (elapsed > 0 && streamOut.outputTokens > 0) {
+                            streamOut.outputTokens * 1000.0 / elapsed
+                        } else 0.0
+                    )
+                    val parsed = validateStreamedInk(
+                        parseActionJson(streamOut.content, snapshot.screenWidth, snapshot.screenHeight, strictJsonMode),
+                        streamOut.previewStrokes
+                    )
+                    return@withContext VlmResponse(
+                        action = parsed,
+                        timings = timing,
+                        rawOutput = streamOut.content.take(300),
+                        thinkingNotice = streamOut.notice,
+                        wasTruncated = streamOut.truncated
+                    )
+                }
+                if (streamOut.code in 200..299) {
+                    return@withContext VlmResponse(
+                        action = VlmAction.Error("Stream interrupted (${streamOut.elapsedMs}ms): ${streamOut.streamError.take(300)}"),
+                        timings = VlmTimings(totalMs = streamOut.elapsedMs),
+                        rawOutput = streamOut.streamError.take(300),
+                        thinkingNotice = streamOut.notice
+                    )
                 }
             }
+            val outcome = postChatWithThinkingFallback(endpoint, baseUrl, apiKey, thinkingSpec, buildPayload)
             val elapsed = outcome.elapsedMs
             val raw = outcome.body
             val notice = outcome.notice
@@ -854,6 +1292,157 @@ Rules:
                 timings = VlmTimings(totalMs = elapsed)
             )
         }
+    }
+
+    /** Freedive Phase 4 — Text-only speculative first-step planner (Plan while listening). */
+    suspend fun planTextOnly(
+        baseUrl: String,
+        modelName: String,
+        apiKey: String = "",
+        isExternal: Boolean = false,
+        userGoal: String,
+        thinkingLevelId: String = "low",
+        sanitizePromptInjection: Boolean = true
+    ): VlmResponse = withContext(Dispatchers.IO) {
+        val start = System.currentTimeMillis()
+        val goal = userGoal.trim().take(SpeculativePlanner.MAX_TEXT_CHARS)
+        val sanitized = PromptInjectionSanitizer.sanitizeScreenText(goal, sanitizePromptInjection)
+        if (sanitized.flagged) {
+            return@withContext VlmResponse(
+                action = VlmAction.Error("Speculative request rejected (${sanitized.reason})"),
+                timings = VlmTimings(totalMs = System.currentTimeMillis() - start)
+            )
+        }
+        if (NanoPolicy.isNanoTarget(baseUrl, modelName)) {
+            val started = System.currentTimeMillis()
+            val availability = nanoClient.checkAvailability()
+            if (availability != NanoAvailability.READY) {
+                return@withContext VlmResponse(
+                    action = VlmAction.Error(NanoPolicy.availabilityMessage(availability)),
+                    timings = VlmTimings(totalMs = System.currentTimeMillis() - started)
+                )
+            }
+            val gen = nanoClient.generate(
+                NanoPolicy.buildTextOnlyPrompt(sanitized.text),
+                maxOutputTokens = NanoPolicy.TEXT_ONLY_MAX_OUTPUT_TOKENS
+            )
+            val elapsed = System.currentTimeMillis() - started
+            if (gen.error != NanoGenerationError.NONE) {
+                return@withContext VlmResponse(
+                    action = VlmAction.Error(NanoPolicy.errorMessage(gen.error, gen.detail)),
+                    timings = VlmTimings(totalMs = elapsed)
+                )
+            }
+            val parsed = parseActionJson(gen.text, 1080, 2400, strictJsonMode = false)
+            return@withContext VlmResponse(parsed, VlmTimings(totalMs = elapsed), gen.text.take(200))
+        }
+        val endpoint = buildChatEndpoint(baseUrl)
+        val systemPrompt = """
+You pre-plan the FIRST step for an Android phone agent BEFORE the screen is read.
+You receive ONLY the user's spoken request text — no screenshot, no UI tree, no app inventory, no device state.
+Output ONLY 1 valid JSON object (no markdown).
+Pick ONE first-step action that does NOT depend on screen contents:
+- {"action":"open_app","app":"package_or_name","reason":"..."}
+- {"action":"open_settings","section":"wifi|bluetooth|display|sound|battery|storage|apps|location","reason":"..."}
+- {"action":"open_uri","uri":"https://...","reason":"..."}
+- {"action":"media_control","command":"play_pause|next|previous|volume_up|volume_down|mute","reason":"..."}
+- {"action":"set_alarm","hour":7,"minute":30,"message":"...","reason":"..."} | {"action":"set_timer","seconds":300,"message":"...","reason":"..."}
+- {"action":"create_calendar_event","title":"...","description":"...","location":"...","start_millis":0,"reason":"..."}
+- {"action":"get_device_info","reason":"..."}
+- {"action":"list_apps","query":"...","reason":"..."}
+- {"action":"draft_email","subject":"...","body":"...","reason":"..."}
+- {"action":"answer","text":"reply in user's language"} ONLY for general-knowledge / calculation / definition questions.
+If the first step needs to see the screen, output {"action":"noop","reason":"needs_screen"}.
+Never output coordinates or element indexes. Never claim an action was done. Never pay/transfer money.
+""".trim()
+        val messages = JSONArray().apply {
+            put(JSONObject().put("role", "system").put("content", systemPrompt))
+            put(JSONObject().put("role", "user").put("content", "Goal: ${sanitized.text}"))
+        }
+        if (ChatGptResponses.isResponsesBase(baseUrl)) {
+            val bearer = OAuthCredentialHolder.chatGptBearer(apiKey)
+            if (bearer.isBlank()) {
+                return@withContext VlmResponse(
+                    action = VlmAction.Error("Not signed in to ChatGPT — tap \"Sign in with ChatGPT\" in Settings"),
+                    timings = VlmTimings(totalMs = System.currentTimeMillis() - start)
+                )
+            }
+            val body = chatGptTransport.buildBody(
+                model = modelName,
+                instructions = systemPrompt,
+                inputText = "Goal: ${sanitized.text}",
+                stream = false,
+                maxOutputTokens = if (isExternal) 400 else 160
+            )
+            val reply = chatGptTransport.execute(ChatGptResponses.RESPONSES_URL, bearer, body)
+            val elapsed = reply.elapsedMs.takeIf { it > 0 } ?: (System.currentTimeMillis() - start)
+            if (reply.error.isNotBlank()) {
+                return@withContext VlmResponse(
+                    action = VlmAction.Error(reply.error),
+                    timings = VlmTimings(totalMs = elapsed, promptTokens = reply.promptTokens, predictedTokens = reply.outputTokens),
+                    rawOutput = reply.error.take(200)
+                )
+            }
+            val parsed = parseActionJson(reply.text, 1080, 2400, strictJsonMode = false)
+            return@withContext VlmResponse(
+                parsed,
+                VlmTimings(totalMs = elapsed, promptTokens = reply.promptTokens, predictedTokens = reply.outputTokens),
+                reply.text.take(200)
+            )
+        }
+        val thinkingSpec = ThinkingPolicy.plan(baseUrl, modelName, isExternal, thinkingLevelId)
+        val isGemini = thinkingSpec.provider == ThinkingPolicy.Provider.GEMINI
+        try {
+            val outcome = postChatWithThinkingFallback(endpoint, baseUrl, apiKey, thinkingSpec) { effort, includeField ->
+                JSONObject().apply {
+                    put("model", modelName)
+                    put("messages", messages)
+                    put("max_tokens", if (isExternal) 400 else 160)
+                    if (!isGemini) {
+                        put("temperature", 0.1)
+                    }
+                    if (!isExternal) {
+                        put("cache_prompt", true)
+                        put("slot_id", 0)
+                    }
+                    putThinkingFields(this, thinkingSpec, effort, includeField)
+                }
+            }
+            val elapsed = outcome.elapsedMs
+            val raw = outcome.body
+            if (outcome.code !in 200..299) {
+                return@withContext VlmResponse(
+                    action = VlmAction.Error("HTTP ${outcome.code} (${elapsed}ms): ${raw.take(200)}"),
+                    timings = VlmTimings(totalMs = elapsed),
+                    rawOutput = raw.take(200),
+                    thinkingNotice = outcome.notice
+                )
+            }
+            val root = JSONObject(raw)
+            val choice0 = root.getJSONArray("choices").getJSONObject(0)
+            val msgObj = choice0.getJSONObject("message")
+            val mainContent = msgObj.optString("content", "").trim()
+            val reasoning = msgObj.optString("reasoning_content", "").trim()
+            val timings = parseTimings(root, elapsed)
+            val contentJson = if (mainContent.isNotBlank()) mainContent else extractActionJsonFromText(reasoning).orEmpty()
+            val parsed = parseActionJson(contentJson, 1080, 2400, strictJsonMode = false)
+            VlmResponse(parsed, timings, mainContent, outcome.notice)
+        } catch (e: Exception) {
+            VlmResponse(
+                action = VlmAction.Error("Connection failed to $endpoint (${System.currentTimeMillis() - start}ms) — ${e.javaClass.simpleName}: ${e.message}"),
+                timings = VlmTimings(totalMs = System.currentTimeMillis() - start)
+            )
+        }
+    }
+
+    private fun isInkDrawingGoal(goal: String): Boolean {
+        val g = goal.trim().lowercase()
+        if (g.isBlank()) return false
+        val cues = listOf(
+            "draw ", "sketch", "illustrat", "doodle", "paint ", "ink ",
+            "ارسم", "رسمة", "ارسملي", "رسوم", "لون "
+        )
+        return cues.any { g.contains(it) }
     }
 
     private fun parseTimings(root: JSONObject, totalMs: Long): VlmTimings {
@@ -1268,6 +1857,72 @@ Rules:
                     if (txt.isNotBlank()) VlmAction.Announce(txt, dur, reason)
                     else VlmAction.Error("نص فارغ في announce")
                 }
+                "draw_ink", "ink", "draw_illustration" -> {
+                    val arr = obj.optJSONArray("strokes") ?: obj.optJSONArray("drawing")
+                    val rows = ArrayList<List<Int>>()
+                    var bad = false
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val rowArr = arr.optJSONArray(i)
+                            if (rowArr == null) {
+                                bad = true
+                                break
+                            }
+                            val row = ArrayList<Int>(rowArr.length())
+                            for (j in 0 until rowArr.length()) {
+                                val v = rowArr.opt(j)
+                                val n = when (v) {
+                                    is Number -> v.toInt()
+                                    is String -> v.trim().toIntOrNull()
+                                    else -> null
+                                }
+                                if (n == null) {
+                                    bad = true
+                                    break
+                                }
+                                row.add(n)
+                            }
+                            if (bad) break
+                            rows.add(row)
+                        }
+                    }
+                    val drawing = if (!bad) InkDrawing.from(rows) else null
+                    if (drawing == null) {
+                        VlmAction.Error(
+                            "draw_ink requires strokes: [[color,width,x,y,x,y,...],...] — colors 0..${InkDrawing.MAX_COLOR_INDEX}, " +
+                                "width ${InkDrawing.MIN_WIDTH}..${InkDrawing.MAX_WIDTH}, coords ${InkDrawing.MIN_COORD}..${InkDrawing.MAX_COORD} " +
+                                "(1..${InkDrawing.MAX_STROKES} strokes, 2..${InkDrawing.MAX_POINTS_PER_STROKE} pts/stroke, <=${InkDrawing.MAX_POINTS} total)."
+                        )
+                    } else {
+                        val target = obj.optString("target", "").trim().lowercase()
+                        val canvas = obj.optBoolean("canvas", false) || target == "canvas"
+                        val rectArr = obj.optJSONArray("canvas_rect")
+                        val rect = if (rectArr != null && rectArr.length() == 4) {
+                            val values = (0 until 4).map { idx ->
+                                val d = rectArr.optDouble(idx, Double.NaN)
+                                if (d.isNaN()) Float.NaN else d.toFloat()
+                            }
+                            if (values.all { it.isFinite() }) values else emptyList()
+                        } else emptyList()
+                        VlmAction.DrawInk(drawing, canvas, rect, reason)
+                    }
+                }
+                "point_to_element", "point_to", "point_element" -> {
+                    val idx = parseFlexIndex(obj)
+                    val q = obj.optString("query", obj.optString("label", obj.optString("text", ""))).trim()
+                    val dur = obj.optLong("duration_ms", obj.optLong("duration", 4000L)).coerceIn(1500L, 8000L)
+                    if (idx >= 0 || q.isNotBlank()) VlmAction.PointToElement(idx, q, dur, reason)
+                    else VlmAction.Error("point_to_element requires index (SoM index) or query (element label) — retrying...")
+                }
+                "draft_email", "email_draft", "compose_email" -> {
+                    val subject = obj.optString("subject", obj.optString("title", "")).trim()
+                    val body = obj.optString("body", obj.optString("content", obj.optString("text", "")))
+                    if (subject.isBlank() || body.isBlank()) {
+                        VlmAction.Error("draft_email requires non-empty subject and body — retrying...")
+                    } else {
+                        VlmAction.DraftEmail(subject, body, reason)
+                    }
+                }
                 "back" -> VlmAction.Back(reason)
                 "home" -> VlmAction.Home(reason)
                 "profile_open", "profile_ready", "open_profile_done" -> VlmAction.ProfileOpen(reason)
@@ -1321,7 +1976,7 @@ Rules:
                     filterPkg = obj.optString("filter_pkg", obj.optString("app", "")),
                     reason = reason
                 )
-                "answer" -> VlmAction.Answer(obj.optString("text", reason))
+                "answer" -> VlmAction.Answer(obj.optString("text", reason), parseAnchorIndex(obj))
                 "done" -> VlmAction.Done(obj.optString("text", reason.ifBlank { "تمت المهمة." }))
                 else -> {
                     val txt = obj.optString("text", "").trim()
@@ -1363,6 +2018,25 @@ Rules:
                 .toIntOrNull() ?: -1
             else -> -1
         }
+    }
+
+    private fun parseAnchorIndex(obj: JSONObject): Int {
+        for (key in listOf("anchor", "anchor_index", "anchor_index_id", "index")) {
+            if (!obj.has(key)) continue
+            val raw = obj.opt(key)
+            val idx = when (raw) {
+                is Number -> raw.toInt()
+                is String -> raw.trim()
+                    .removePrefix("el_")
+                    .removePrefix("[")
+                    .removeSuffix("]")
+                    .trim()
+                    .toIntOrNull() ?: -1
+                else -> -1
+            }
+            if (idx >= 0) return idx
+        }
+        return -1
     }
 
     private fun parseFlexFloat(obj: JSONObject, key: String, defaultValue: Float): Float {

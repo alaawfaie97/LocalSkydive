@@ -43,4 +43,76 @@
     <string name="toggle_block_system_installers">Protect permission dialogs &amp; app installers</string>
     <string name="toggle_adaptive_zoom">Adaptive zoom for dense UI regions</string>
     <string name="toggle_clipboard_fallback">Allow clipboard paste fallback (off by default for privacy)</string>
+
+    <!-- Freedive Phase 1 — Default Assistant & Text Selection (PROCESS_TEXT) -->
+    <string name="selection_action">Calculate / Convert with LocalSkydive</string>
+    <string name="selection_title">⚡ Instant Result (0 tokens · Offline)</string>
+    <string name="selection_no_match">Could not calculate, convert, or determine time from the selected text.</string>
+    <string name="selection_copy">Copy</string>
+    <string name="selection_copied">Result copied ✅</string>
+    <string name="selection_close">Close</string>
+    <string name="selection_unsupported">Could not calculate, convert, or determine time from the selected text.</string>
+    <string name="selection_examples">Examples: "15% of 240", "12 km to miles", "72 F to C", or "3:30 pm London in New York".</string>
+    <string name="selection_note">Calculated locally offline (0 tokens · nothing leaves your device).</string>
+
+    <!-- Freedive Phase 2 — Floating Answer Card -->
+    <string name="answer_card_title">LocalSkydive · Answer</string>
+    <string name="answer_card_close">Close</string>
+    <string name="answer_card_copy">Copy</string>
+    <string name="answer_card_copied">Copied ✅</string>
+    <string name="answer_card_copy_failed">Could not copy answer</string>
+    <string name="answer_card_speak">Speak</string>
+    <string name="answer_follow_up_hint">Ask a follow-up…</string>
+    <string name="answer_follow_up_send">Send</string>
+    <string name="answer_follow_up_expired">Follow-up context expired — ask a new question.</string>
+
+    <!-- Freedive Phase 2 — Email Draft Card -->
+    <string name="draft_card_title">✉️ Email Draft</string>
+    <string name="draft_card_close">Close</string>
+    <string name="draft_card_copy">📋 Copy draft</string>
+    <string name="draft_card_copied">Copied ✅</string>
+    <string name="draft_card_copy_failed">Could not copy draft</string>
+    <string name="draft_card_open_mail">📧 Open in mail app</string>
+    <string name="draft_card_open_failed">No mail app found to open this draft.</string>
+    <string name="draft_card_note">No recipient is set and nothing is sent automatically — you review and send it yourself.</string>
+    <string name="btn_default_assistant">🤖 Set as Default Digital Assistant</string>
+    <string name="default_assistant_hint">When set as the default assistant, the assistant gesture (power button / corner swipe) opens the floating bar directly over your current app.</string>
+    <string name="default_assistant_open_failed">Could not open Digital Assistant Settings automatically — open Settings → Apps → Default apps → Digital assistant app.</string>
+
+    <!-- Freedive Phase 2 — Floating Answer Card -->
+    <string name="toggle_floating_answer_card">Smart floating answer card over current app (draggable + follow-up)</string>
+
+    <!-- Freedive Phase 3 — Pause/Resume + Step Review + Manual Chained Commands -->
+    <string name="toggle_step_review_strict">Review every step before executing (STRICT — instead of edits/typing/drags/long-press only)</string>
+    <string name="toggle_manual_no_model">Manual mode without model (tap/type/scroll until/point to — up to 6 chained steps)</string>
+    <string name="overlay_pause_btn">Pause</string>
+    <string name="overlay_resume_btn">Resume</string>
+    <string name="overlay_manual_mode_btn">Manual mode without model (tap to toggle)</string>
+    <string name="overlay_manual_mode_on">Manual mode without model — ON (tap to disable)</string>
+
+    <!-- Freedive Phase 4 — Keep Listening + Plan While Listening -->
+    <string name="toggle_keep_listening">Keep listening after task completes (reopens mic after answer TTS — off by default for privacy; stops on "stop listening", Stop button, 2 min silence, screen lock, or app switch)</string>
+    <string name="toggle_plan_while_listening">Plan while listening (speculative text-only request after 240ms pause; may use extra tokens — off by default)</string>
+
+    <!-- Freedive Phase 6 — Browser OAuth (ChatGPT Responses · OpenRouter) + Gemini Nano -->
+    <string name="auth_chatgpt_login">🔐 Sign in with ChatGPT</string>
+    <string name="auth_openrouter_login">🔐 Sign in with OpenRouter</string>
+    <string name="auth_gemini_nano">💫 Gemini Nano (System Model)</string>
+    <string name="auth_sign_out">🚪 Sign out</string>
+    <string name="auth_cancel">Cancel</string>
+    <string name="auth_waiting_browser">⏳ Waiting for browser sign-in to complete…</string>
+
+    <!-- Freedive Phase 7 — Live & Realtime Sessions -->
+    <string name="live_section_title">🔴 Live &amp; Realtime Sessions</string>
+    <string name="live_privacy_warning">⚠️ Privacy: Live calls stream your screen video and microphone audio to OpenAI only during the session. Realtime mode sends speech transcripts, UI tree text, and thumbnails only when the screen changes. LocalSkydive itself, banking/wallet apps, password fields, and OTP screens are automatically excluded.</string>
+    <string name="live_cost_warning">💸 Cost: Live calls and Realtime streaming consume OpenAI credits based on duration and video. Both toggles start OFF and only run when you enable them. Live calls auto-end after 10 minutes, on screen lock, on model/permission change, or when pressing Stop.</string>
+    <string name="live_realtime_toggle">Realtime Streaming (WebSocket) — partial transcript + UI tree + thumbnail on screen change only (off by default; closes automatically on Pause/Stop/overlay close/model switch/email draft)</string>
+    <string name="live_sessions_toggle">Live Call Sessions (GPT-Live WebRTC — voice + screen) — explicit Android consent per call, auto-stops after 10 min, screen lock, permission/model change, or Stop (off by default)</string>
+    <string name="live_start_session">🔴 Start Live Session (WebRTC)</string>
+    <string name="live_end_session">⏹ End Live Session</string>
+    <string name="live_status_off">🔴 Realtime WebSocket: Off · Live Sessions (WebRTC): Off</string>
+    <string name="live_call_channel_title">LocalSkydive — Live Session</string>
+    <string name="live_call_notification_title">🔴 LocalSkydive Live Session</string>
+    <string name="live_call_notification_text">Screen and audio are streaming to OpenAI during this session — tap Stop Session to end immediately.</string>
+    <string name="live_call_stop">⏹ Stop Session</string>
 </resources>

@@ -69,6 +69,17 @@
         <item name="elevation">0dp</item>
     </style>
 
+    <!-- Freedive Phase 1 — Text selection dialog (PROCESS_TEXT): dark floating read-only dialog -->
+    <style name="Theme.LocalSkydive.SelectionDialog" parent="android:Theme.Material.Dialog.NoActionBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:backgroundDimEnabled">true</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:textColorPrimary">@color/text_primary</item>
+        <item name="android:textColorSecondary">@color/text_secondary</item>
+        <item name="android:colorAccent">@color/accent_blue</item>
+    </style>
+
     <!-- عناوين بطاقات الأقسام -->
     <style name="TextAppearance.LocalSkydive.SectionTitle" parent="TextAppearance.MaterialComponents.Subtitle1">
         <item name="android:textSize">15sp</item>

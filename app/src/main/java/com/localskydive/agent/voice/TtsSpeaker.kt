@@ -3,6 +3,7 @@ package com.localskydive.agent.voice
 import android.content.Context
 import android.media.AudioAttributes
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import com.localskydive.agent.config.AgentPreferences
 import com.localskydive.agent.engine.AgentOrchestrator
 import kotlinx.coroutines.CoroutineScope
@@ -10,6 +11,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import java.util.Locale
+import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -22,6 +24,41 @@ import java.util.concurrent.atomic.AtomicInteger
  * والفشل المتكرر (حدّان متتاليان) يتخطى جوجل مؤقتاً 60 ثانية لتجنّب التأخير.
  */
 object TtsSpeaker {
+    /** Freedive Phase 4 — Observer notified once when TTS finishes, fails, or is stopped. */
+    interface UtteranceObserver {
+        fun onUtteranceFinished(completed: Boolean)
+    }
+
+    private val utteranceObservers = CopyOnWriteArraySet<UtteranceObserver>()
+
+    @Volatile
+    private var speaking = false
+
+    @Volatile
+    private var currentUtteranceId: String = ""
+
+    val isSpeaking: Boolean get() = speaking
+
+    fun addUtteranceObserver(observer: UtteranceObserver) {
+        utteranceObservers.add(observer)
+    }
+
+    fun removeUtteranceObserver(observer: UtteranceObserver) {
+        utteranceObservers.remove(observer)
+    }
+
+    private fun finishUtterance(completed: Boolean) {
+        if (!speaking) return
+        speaking = false
+        currentUtteranceId = ""
+        for (observer in utteranceObservers) {
+            try {
+                observer.onUtteranceFinished(completed)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     private var tts: TextToSpeech? = null
 
     @Volatile
@@ -56,6 +93,28 @@ object TtsSpeaker {
             initInFlight = false
             if (status == TextToSpeech.SUCCESS) {
                 ready = true
+                try {
+                    tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                        override fun onStart(utteranceId: String?) {}
+                        override fun onDone(utteranceId: String?) {
+                            if (utteranceId != null && utteranceId == currentUtteranceId) {
+                                finishUtterance(true)
+                            }
+                        }
+                        @Deprecated("Deprecated in Java")
+                        override fun onError(utteranceId: String?) {
+                            if (utteranceId != null && utteranceId == currentUtteranceId) {
+                                finishUtterance(false)
+                            }
+                        }
+                        override fun onError(utteranceId: String?, errorCode: Int) {
+                            if (utteranceId != null && utteranceId == currentUtteranceId) {
+                                finishUtterance(false)
+                            }
+                        }
+                    })
+                } catch (_: Exception) {
+                }
                 try {
                     tts?.setAudioAttributes(
                         AudioAttributes.Builder()
@@ -105,6 +164,8 @@ object TtsSpeaker {
 
         val gen = generation.incrementAndGet()
         stopActivePlayback()
+        speaking = false
+        currentUtteranceId = ""
 
         val prefs = try {
             AgentPreferences(app)
@@ -136,6 +197,8 @@ object TtsSpeaker {
         val model = prefs?.ttsGeminiModel ?: GeminiTtsCatalog.DEFAULT_MODEL
         val voiceName = prefs?.ttsGeminiVoice ?: GeminiTtsCatalog.DEFAULT_VOICE
         val style = prefs?.ttsGeminiStyle ?: GeminiTtsCatalog.DEFAULT_STYLE
+        speaking = true
+        currentUtteranceId = "gemini_tts_$gen"
         scope.launch {
             val res = client.speak(
                 text = clean,
@@ -150,6 +213,7 @@ object TtsSpeaker {
                 consecutiveGeminiFailures = 0
                 lastGeminiFailureAt = 0L
                 log("🔊 [Gemini TTS · $model · $voiceName] Spoken via Google (${ms}ms)")
+                finishUtterance(true)
                 onEngineSelected?.invoke(TtsResult(TtsResult.ENGINE_GEMINI, null))
             }.onFailure { err ->
                 consecutiveGeminiFailures += 1
@@ -169,14 +233,20 @@ object TtsSpeaker {
         if (engine == null || !ready) {
             // المهيّئ ليس جاهزاً بعد — التقط الجملة ونفّذها فور اكتمال onInit
             pendingText = clean
+            speaking = true
+            currentUtteranceId = ""
             return
         }
         val hasArabic = clean.any { it in '\u0600'..'\u06FF' }
         val locale = if (hasArabic) pickArabicLocale(engine) else Locale.US
+        val utteranceId = "skydive_tts_${generation.get()}"
+        speaking = true
+        currentUtteranceId = utteranceId
         try {
             engine.language = locale
-            engine.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "skydive_tts")
+            engine.speak(clean, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
         } catch (_: Exception) {
+            finishUtterance(false)
         }
     }
 
@@ -212,6 +282,9 @@ object TtsSpeaker {
     fun stop() {
         generation.incrementAndGet()
         stopActivePlayback()
+        if (speaking) {
+            finishUtterance(false)
+        }
     }
 
     private fun log(entry: String) {

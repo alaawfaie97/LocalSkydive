@@ -12,6 +12,7 @@ import android.view.KeyEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.EditorInfo
 import androidx.annotation.RequiresApi
+import java.security.MessageDigest
 
 /**
  * Safe focused-editor input controller adapted from Joyride's SkydiveEditor.
@@ -347,6 +348,105 @@ object SkydiveEditor {
             if (ownsNode) safeRecycle(node)
         }
     }
+
+    /**
+     * API 33+ — Submit search in the focused input via:
+     * `InputConnection.performEditorAction(IME_ACTION_SEARCH)` with full validation:
+     * - Field: focused, editable, visible, enabled, non-password/non-sensitive, not hint text.
+     * - Text: non-empty, matches expectedText (if given) with SHA-256 freshness check.
+     * - IME: attached to same package, pure IME_ACTION_SEARCH with no custom actionId/label.
+     * Adapted from `submitSearch` in EditorInput.kt (Freedive · MIT).
+     */
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    fun submitViaInputConnection(
+        service: SkydiveAccessibilityService,
+        expectedText: String? = null,
+        targetWindowId: Int = -1
+    ): Boolean {
+        if (!WindowPolicy.isDeviceInteractiveAndUnlocked(service)) return false
+        val (node, ownsNode) = findFocusedNode(service, allowFallbackFirstEditable = false)
+        try {
+            if (node == null) return false
+            if (!node.refresh()) return false
+            if (targetWindowId >= 0 && node.windowId != targetWindowId) return false
+            if (!node.isEnabled || !node.isEditable || !node.isFocused) return false
+            if (!node.isVisibleToUser || node.isPassword || isSensitiveInputType(node.inputType)) return false
+            if (node.isShowingHintText) return false
+            val nodePkg = node.packageName?.toString().orEmpty()
+            if (nodePkg.isBlank() || WindowPolicy.isPermissionOrInstallerPackage(nodePkg)) return false
+            val fieldText = node.text?.toString()?.trim().orEmpty()
+            if (fieldText.isEmpty()) return false
+            if (expectedText != null && !searchTextMatches(fieldText, expectedText)) return false
+            val digestBefore = searchTextDigest(fieldText)
+
+            val ime = try {
+                service.inputMethod
+            } catch (_: Throwable) {
+                null
+            } ?: return false
+            val info = ime.currentInputEditorInfo ?: return false
+            if (!ime.currentInputStarted) return false
+            if (info.packageName != nodePkg) return false
+            if (isSensitiveInputType(info.inputType)) return false
+            if (!isSearchImeAction(info.imeOptions, info.actionId, info.actionLabel)) return false
+            if (!hasFocusedInput(service, node)) return false
+            val conn = ime.currentInputConnection ?: return false
+
+            if (!node.refresh()) return false
+            val nowText = node.text?.toString()?.trim().orEmpty()
+            if (nowText.isEmpty() || searchTextDigest(nowText) != digestBefore) return false
+            if (expectedText != null && !searchTextMatches(nowText, expectedText)) return false
+            val currentIme = try {
+                service.inputMethod
+            } catch (_: Throwable) {
+                null
+            } ?: return false
+            if (currentIme.currentInputEditorInfo !== info) return false
+            return try {
+                conn.performEditorAction(EditorInfo.IME_ACTION_SEARCH)
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        } finally {
+            if (ownsNode) safeRecycle(node)
+        }
+    }
+
+    private fun hasFocusedInput(service: AccessibilityService, node: AccessibilityNodeInfo): Boolean {
+        val active = try {
+            service.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        } catch (_: Throwable) {
+            null
+        } ?: return false
+        val same = active == node
+        if (active !== node) {
+            @Suppress("DEPRECATION")
+            try {
+                active.recycle()
+            } catch (_: Throwable) {
+            }
+        }
+        return same
+    }
+
+    fun isSearchImeAction(imeOptions: Int, actionId: Int, actionLabel: CharSequence?): Boolean =
+        (imeOptions and IME_MASK_ACTION) == IME_ACTION_SEARCH && actionId == 0 && actionLabel.isNullOrEmpty()
+
+    fun searchTextDigest(text: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(text.trim().toByteArray(Charsets.UTF_8))
+        val hex = "0123456789abcdef"
+        val sb = StringBuilder(digest.size * 2)
+        for (b in digest) {
+            val v = b.toInt() and 0xff
+            sb.append(hex[v ushr 4])
+            sb.append(hex[v and 0x0f])
+        }
+        return sb.toString()
+    }
+
+    fun searchTextMatches(fieldText: String, expected: String): Boolean =
+        fieldText.trim() == expected.trim()
 
     private fun sendKeyNodeFallback(
         node: AccessibilityNodeInfo,

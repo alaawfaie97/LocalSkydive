@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Bitmap
+import android.graphics.Path
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -1259,6 +1260,10 @@ class SkydiveAccessibilityService : AccessibilityService() {
         holdBeforeMoveMs: Long = 0L
     ): Boolean = gestureController.dragBetween(fromX, fromY, toX, toY, durationMs, holdBeforeMoveMs)
 
+    /** Freedive Phase 5 — Continuous pen stroke (Cubic Bézier Path) on an external drawing canvas. */
+    suspend fun inkStrokePath(path: Path, durationMs: Long): Boolean =
+        gestureController.inkStroke(path, durationMs)
+
     suspend fun dragPhase(
         gestureId: Long,
         phase: String,
@@ -1268,6 +1273,27 @@ class SkydiveAccessibilityService : AccessibilityService() {
     ): Boolean = gestureController.dragPhaseSuspend(gestureId, phase, x, y, durationMs)
 
     fun cancelActiveGesture(gestureId: Long? = null) = gestureController.cancelActiveGesture(gestureId)
+
+    /**
+     * Freedive Phase 1 — Drag element to element via Native Drag (API 32+) with path fallback.
+     */
+    suspend fun dragElementToElement(
+        from: UiElement,
+        to: UiElement,
+        durationMs: Long = 380L
+    ): SkydiveGesture.DragMode = gestureController.dragElementToElement(from, to, durationMs)
+
+    suspend fun dragElementToElement(
+        from: UiElement,
+        to: UiElement,
+        fallbackFromX: Float,
+        fallbackFromY: Float,
+        fallbackToX: Float,
+        fallbackToY: Float,
+        durationMs: Long = 380L
+    ): SkydiveGesture.DragMode = gestureController.dragElementToElement(
+        from, to, fallbackFromX, fallbackFromY, fallbackToX, fallbackToY, durationMs
+    )
 
     suspend fun findElementAndTap(query: String, snapshot: ScreenSnapshot? = null): UiElement? {
         val snap = snapshot ?: captureScreenSnapshot()
@@ -1422,6 +1448,14 @@ class SkydiveAccessibilityService : AccessibilityService() {
 
     fun getFocusedEditableInfo(): SkydiveEditor.FocusedEditableInfo? {
         return SkydiveEditor.getFocusedEditableInfo(this)
+    }
+
+    /**
+     * Freedive Phase 1 — Submit search in focused input via InputConnection on API 33+.
+     */
+    fun submitViaInputConnection(expectedText: String? = null, targetWindowId: Int = -1): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
+        return SkydiveEditor.submitViaInputConnection(this, expectedText, targetWindowId)
     }
 
     fun performGlobalActionSafe(actionName: String): Boolean {

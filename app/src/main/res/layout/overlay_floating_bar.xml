@@ -5,7 +5,7 @@
     android:layout_height="wrap_content"
     android:background="@drawable/bg_pill_dark"
     android:elevation="10dp"
-    android:minWidth="260dp"
+    android:minWidth="292dp"
     android:orientation="vertical"
     android:padding="12dp">
 
@@ -52,9 +52,38 @@
         </LinearLayout>
 
         <TextView
+            android:id="@+id/btnOverlayManual"
+            android:layout_width="32dp"
+            android:layout_height="32dp"
+            android:layout_marginStart="4dp"
+            android:clickable="true"
+            android:contentDescription="@string/overlay_manual_mode_btn"
+            android:focusable="true"
+            android:gravity="center"
+            android:text="✋"
+            android:textColor="@color/text_secondary"
+            android:textSize="14sp" />
+
+        <TextView
+            android:id="@+id/btnOverlayPause"
+            android:layout_width="36dp"
+            android:layout_height="36dp"
+            android:layout_marginStart="4dp"
+            android:background="@drawable/bg_pill_dark"
+            android:clickable="true"
+            android:contentDescription="@string/overlay_pause_btn"
+            android:focusable="true"
+            android:gravity="center"
+            android:text="⏸"
+            android:textColor="@color/text_primary"
+            android:textSize="14sp"
+            android:visibility="gone" />
+
+        <TextView
             android:id="@+id/btnOverlayStop"
             android:layout_width="36dp"
             android:layout_height="36dp"
+            android:layout_marginStart="4dp"
             android:background="@drawable/bg_btn_danger"
             android:gravity="center"
             android:text="■"

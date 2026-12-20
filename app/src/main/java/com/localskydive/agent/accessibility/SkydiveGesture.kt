@@ -4,9 +4,14 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.accessibilityservice.GestureDescription.StrokeDescription
 import android.graphics.Path
+import android.graphics.Rect
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.view.accessibility.AccessibilityNodeInfo
+import androidx.annotation.RequiresApi
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 
@@ -128,6 +133,10 @@ class SkydiveGesture(
         return dispatchStrokeSuspend(StrokeDescription(path, 0L, safeDuration))
     }
 
+    /** Freedive Phase 5 — Continuous pen stroke (Cubic Bézier Path) on a drawing canvas. */
+    suspend fun inkStroke(path: Path, durationMs: Long): Boolean =
+        dispatchStrokeSuspend(StrokeDescription(path, 0L, durationMs.coerceIn(60L, 3000L)))
+
     suspend fun dragBetween(
         fromX: Float,
         fromY: Float,
@@ -151,6 +160,239 @@ class SkydiveGesture(
             return false
         }
         return dragPhaseSuspend(id, "up", ex, ey, 16L)
+    }
+
+    /** Outcome of element-to-element drag: Native Drag (API 32+), path fallback, or failure. */
+    enum class DragMode { NATIVE, PATH, FAILED }
+
+    /**
+     * Freedive Phase 1 — Drag element to element:
+     * - On API 32+: tries Native Drag first (ACTION_DRAG_START -> ACTION_DRAG_DROP).
+     * - Falls back to path drag when unsupported or either endpoint is editable/password.
+     */
+    suspend fun dragElementToElement(
+        from: UiElement,
+        to: UiElement,
+        durationMs: Long = 380L
+    ): DragMode = dragElementToElement(
+        from = from,
+        to = to,
+        fallbackFromX = from.tapCenterX.toFloat(),
+        fallbackFromY = from.tapCenterY.toFloat(),
+        fallbackToX = to.tapCenterX.toFloat(),
+        fallbackToY = to.tapCenterY.toFloat(),
+        durationMs = durationMs
+    )
+
+    suspend fun dragElementToElement(
+        from: UiElement,
+        to: UiElement,
+        fallbackFromX: Float,
+        fallbackFromY: Float,
+        fallbackToX: Float,
+        fallbackToY: Float,
+        durationMs: Long = 380L
+    ): DragMode {
+        if (!from.editable && !to.editable && !from.isPassword && !to.isPassword &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S_V2
+        ) {
+            if (tryNativeDrag(from, to)) return DragMode.NATIVE
+        }
+        return if (dragBetween(fallbackFromX, fallbackFromY, fallbackToX, fallbackToY, durationMs)) {
+            DragMode.PATH
+        } else {
+            DragMode.FAILED
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.S_V2)
+    private suspend fun tryNativeDrag(from: UiElement, to: UiElement): Boolean {
+        val started = onMainThread { NativeDragApi32.performDragStart(service, from) }
+        if (!started) return false
+        delay(NATIVE_DRAG_SETTLE_MS)
+        val dropped = onMainThread { NativeDragApi32.performDrop(service, to) }
+        if (dropped) return true
+        onMainThread { NativeDragApi32.cancelDrag(service) }
+        return false
+    }
+
+    private suspend fun onMainThread(block: () -> Boolean): Boolean = suspendCancellableCoroutine { cont ->
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            val result = try {
+                block()
+            } catch (_: Throwable) {
+                false
+            }
+            if (cont.isActive) cont.resume(result)
+        } else {
+            mainHandler.post {
+                if (cont.isActive) {
+                    val result = try {
+                        block()
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    if (cont.isActive) cont.resume(result)
+                }
+            }
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.S_V2)
+    private object NativeDragApi32 {
+        private val ACTION_DRAG_START_ID = AccessibilityNodeInfo.AccessibilityAction.ACTION_DRAG_START.id
+        private val ACTION_DRAG_DROP_ID = AccessibilityNodeInfo.AccessibilityAction.ACTION_DRAG_DROP.id
+        private val ACTION_DRAG_CANCEL_ID = AccessibilityNodeInfo.AccessibilityAction.ACTION_DRAG_CANCEL.id
+
+        fun performDragStart(service: AccessibilityService, el: UiElement): Boolean =
+            actOnElement(service, el, ACTION_DRAG_START_ID)
+
+        fun performDrop(service: AccessibilityService, el: UiElement): Boolean =
+            actOnElement(service, el, ACTION_DRAG_DROP_ID)
+
+        fun cancelDrag(service: AccessibilityService): Boolean {
+            val roots = readRoots(service, -1)
+            try {
+                for (root in roots) {
+                    if (actOnAnyNode(root, ACTION_DRAG_CANCEL_ID, 0, intArrayOf(MAX_NODES))) return true
+                }
+            } catch (_: Throwable) {
+            } finally {
+                roots.forEach { safeRecycle(it) }
+            }
+            return false
+        }
+
+        private fun actOnElement(service: AccessibilityService, el: UiElement, actionId: Int): Boolean {
+            val roots = readRoots(service, el.windowId)
+            try {
+                for (root in roots) {
+                    if (actOnElementInTree(root, el, actionId, 0, intArrayOf(MAX_NODES))) return true
+                }
+            } catch (_: Throwable) {
+            } finally {
+                roots.forEach { safeRecycle(it) }
+            }
+            return false
+        }
+
+        private fun readRoots(service: AccessibilityService, windowId: Int): List<AccessibilityNodeInfo> {
+            val roots = ArrayList<AccessibilityNodeInfo>(2)
+            try {
+                val wins = service.windows
+                if (!wins.isNullOrEmpty()) {
+                    for (w in wins) {
+                        if (windowId < 0 || w.id == windowId) {
+                            try {
+                                w.root?.let { roots.add(it) }
+                            } catch (_: Throwable) {
+                            }
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+            if (roots.isEmpty()) {
+                try {
+                    service.rootInActiveWindow?.let { roots.add(it) }
+                } catch (_: Throwable) {
+                }
+            }
+            return roots
+        }
+
+        private fun actOnElementInTree(
+            node: AccessibilityNodeInfo,
+            el: UiElement,
+            actionId: Int,
+            depth: Int,
+            budget: IntArray
+        ): Boolean {
+            budget[0] -= 1
+            if (depth > 24 || budget[0] < 0) return false
+            val rect = Rect()
+            node.getBoundsInScreen(rect)
+            val boundsMatch = iou(rect, el.effectiveBounds) >= MATCH_IOU || iou(rect, el.bounds) >= MATCH_IOU
+            if (boundsMatch && matchesLabel(node, el)) {
+                val advertised = node.actionList.any { it.id == actionId }
+                if (advertised && node.performAction(actionId)) return true
+            }
+            for (i in 0 until node.childCount) {
+                val child = try {
+                    node.getChild(i)
+                } catch (_: Throwable) {
+                    null
+                } ?: continue
+                val ok = try {
+                    actOnElementInTree(child, el, actionId, depth + 1, budget)
+                } finally {
+                    safeRecycle(child)
+                }
+                if (ok) return true
+            }
+            return false
+        }
+
+        private fun actOnAnyNode(
+            node: AccessibilityNodeInfo,
+            actionId: Int,
+            depth: Int,
+            budget: IntArray
+        ): Boolean {
+            budget[0] -= 1
+            if (depth > 24 || budget[0] < 0) return false
+            if (node.actionList.any { it.id == actionId } && node.performAction(actionId)) return true
+            for (i in 0 until node.childCount) {
+                val child = try {
+                    node.getChild(i)
+                } catch (_: Throwable) {
+                    null
+                } ?: continue
+                val ok = try {
+                    actOnAnyNode(child, actionId, depth + 1, budget)
+                } finally {
+                    safeRecycle(child)
+                }
+                if (ok) return true
+            }
+            return false
+        }
+
+        private fun matchesLabel(node: AccessibilityNodeInfo, el: UiElement): Boolean {
+            val idOk = el.viewId.isBlank() || node.viewIdResourceName?.endsWith(el.viewId) == true
+            if (!idOk) return false
+            if (el.text.isBlank() && el.contentDescription.isBlank()) return true
+            val nodeText = node.text?.toString()?.trim().orEmpty()
+            val nodeDesc = node.contentDescription?.toString()?.trim().orEmpty()
+            val textOk = el.text.isBlank() || nodeText == el.text.trim()
+            val descOk = el.contentDescription.isBlank() || nodeDesc == el.contentDescription.trim()
+            return textOk && descOk
+        }
+
+        private fun iou(a: Rect, b: Rect): Float {
+            if (a.isEmpty || b.isEmpty) return 0f
+            val left = maxOf(a.left, b.left)
+            val top = maxOf(a.top, b.top)
+            val right = minOf(a.right, b.right)
+            val bottom = minOf(a.bottom, b.bottom)
+            if (right <= left || bottom <= top) return 0f
+            val intersection = (right - left).toLong() * (bottom - top).toLong()
+            val areaA = a.width().toLong() * a.height().toLong()
+            val areaB = b.width().toLong() * b.height().toLong()
+            val union = areaA + areaB - intersection
+            return if (union <= 0L) 0f else intersection.toFloat() / union.toFloat()
+        }
+
+        private fun safeRecycle(node: AccessibilityNodeInfo?) {
+            try {
+                @Suppress("DEPRECATION")
+                node?.recycle()
+            } catch (_: Throwable) {
+            }
+        }
+
+        private const val MATCH_IOU = 0.75f
+        private const val MAX_NODES = 300
     }
 
     fun dragPhase(
@@ -306,5 +548,6 @@ class SkydiveGesture(
     companion object {
         private const val TAG = "SkydiveGesture"
         const val DEFAULT_HOLD_LIMIT_MS = 12_000L
+        const val NATIVE_DRAG_SETTLE_MS = 180L
     }
 }

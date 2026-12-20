@@ -2,6 +2,9 @@ package com.localskydive.agent.config
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.localskydive.agent.auth.ChatGptResponses
+import com.localskydive.agent.engine.StepReviewMode
+import com.localskydive.agent.engine.StepReviewPolicy
 import com.localskydive.agent.engine.ThinkingPolicy
 import com.localskydive.agent.voice.GeminiTtsCatalog
 import java.security.SecureRandom
@@ -29,11 +32,56 @@ class AgentPreferences(context: Context) {
     /** Lists all known sensitive preference keys (names only, never values). */
     fun secretKeysSnapshot(): List<String> {
         val dynamicApiKeys = prefs.all.keys.filter { it.startsWith(API_KEY_PREFIX) }
-        return (listOf(KEY_EXT_KEY, KEY_GEMINI_AUDIO_KEY, KEY_MCP_AUTH_TOKEN) + dynamicApiKeys).distinct()
+        return (listOf(
+            KEY_EXT_KEY, KEY_GEMINI_AUDIO_KEY, KEY_MCP_AUTH_TOKEN,
+            KEY_CHATGPT_ACCESS, KEY_CHATGPT_REFRESH, KEY_OPENROUTER_OAUTH_KEY
+        ) + dynamicApiKeys).distinct()
     }
 
     private fun migrateLegacySecrets() {
         securePrefs.migrateKeys(secretKeysSnapshot())
+    }
+
+    // ===== Freedive Phase 6 — OAuth accounts (ChatGPT Responses · OpenRouter) encrypted via SecurePrefs =====
+
+    var chatGptAccessToken: String
+        get() = securePrefs.getSecret(KEY_CHATGPT_ACCESS, "")
+        set(value) = securePrefs.putSecret(KEY_CHATGPT_ACCESS, value.trim())
+
+    var chatGptRefreshToken: String
+        get() = securePrefs.getSecret(KEY_CHATGPT_REFRESH, "")
+        set(value) = securePrefs.putSecret(KEY_CHATGPT_REFRESH, value.trim())
+
+    var chatGptExpiresAtSec: Long
+        get() = prefs.getLong(KEY_CHATGPT_EXPIRES_AT, 0L)
+        set(value) = prefs.edit().putLong(KEY_CHATGPT_EXPIRES_AT, value).apply()
+
+    var chatGptClientId: String
+        get() = prefs.getString(KEY_CHATGPT_CLIENT_ID, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_CHATGPT_CLIENT_ID, value.trim()).apply()
+
+    var chatGptSubjectHash: String
+        get() = prefs.getString(KEY_CHATGPT_SUBJECT_HASH, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_CHATGPT_SUBJECT_HASH, value.trim()).apply()
+
+    var chatGptHostId: String
+        get() = prefs.getString(KEY_CHATGPT_HOST_ID, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_CHATGPT_HOST_ID, value.trim()).apply()
+
+    var chatGptModel: String
+        get() = prefs.getString(KEY_CHATGPT_MODEL, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_CHATGPT_MODEL, value.trim()).apply()
+
+    var openRouterOAuthKey: String
+        get() = securePrefs.getSecret(KEY_OPENROUTER_OAUTH_KEY, "")
+        set(value) = securePrefs.putSecret(KEY_OPENROUTER_OAUTH_KEY, value.trim())
+
+    fun chatGptSignedIn(): Boolean = chatGptAccessToken.isNotBlank() || chatGptRefreshToken.isNotBlank()
+
+    fun clearChatGptTokens() {
+        securePrefs.putSecret(KEY_CHATGPT_ACCESS, "")
+        securePrefs.putSecret(KEY_CHATGPT_REFRESH, "")
+        prefs.edit().putLong(KEY_CHATGPT_EXPIRES_AT, 0L).apply()
     }
 
     // Local NPU Server settings
@@ -274,7 +322,11 @@ class AgentPreferences(context: Context) {
     // Active resolved helpers
     fun activeBaseUrl(): String = if (useExternalApi) externalBaseUrl else vlmBaseUrl
     fun activeModelName(): String = if (useExternalApi) externalModelName else vlmModelName
-    fun activeApiKey(): String = if (useExternalApi) externalApiKey else ""
+    fun activeApiKey(): String = when {
+        !useExternalApi -> ""
+        ChatGptResponses.isResponsesBase(externalBaseUrl) -> chatGptAccessToken
+        else -> externalApiKey
+    }
     fun activeSendVision(): Boolean = if (useExternalApi) externalSendVision else true
 
     // Per-model «مستوى التفكير» (thinking level): tiny "model=level" map stored as one string.
@@ -303,6 +355,65 @@ class AgentPreferences(context: Context) {
     var liveAnnotationsEnabled: Boolean
         get() = prefs.getBoolean(KEY_LIVE_ANNOTATIONS, true)
         set(value) = prefs.edit().putBoolean(KEY_LIVE_ANNOTATIONS, value).apply()
+
+    /** Freedive Phase 2 — Smart floating answer card over current app (draggable + follow-up). */
+    var showFloatingAnswerCard: Boolean
+        get() = prefs.getBoolean(KEY_SHOW_FLOATING_ANSWER, true)
+        set(value) = prefs.edit().putBoolean(KEY_SHOW_FLOATING_ANSWER, value).apply()
+
+    /** Freedive Phase 3 — Step review mode: "quick" (default) or "strict". */
+    var stepReviewMode: String
+        get() = StepReviewPolicy.normalizeMode(prefs.getString(KEY_STEP_REVIEW_MODE, null)).id
+        set(value) = prefs.edit()
+            .putString(KEY_STEP_REVIEW_MODE, StepReviewPolicy.normalizeMode(value).id)
+            .apply()
+
+    var stepReviewStrict: Boolean
+        get() = stepReviewMode == StepReviewMode.STRICT.id
+        set(value) {
+            stepReviewMode = if (value) StepReviewMode.STRICT.id else StepReviewMode.QUICK.id
+        }
+
+    /** Freedive Phase 3 — Manual mode without model (chained offline commands, 0 tokens). */
+    var manualModeWithoutModel: Boolean
+        get() = prefs.getBoolean(KEY_MANUAL_NO_MODEL, false)
+        set(value) = prefs.edit().putBoolean(KEY_MANUAL_NO_MODEL, value).apply()
+
+    /** Freedive Phase 4 — Keep listening after task completes (off by default for privacy). */
+    var keepListeningAfterTask: Boolean
+        get() = prefs.getBoolean(KEY_KEEP_LISTENING, false)
+        set(value) = prefs.edit().putBoolean(KEY_KEEP_LISTENING, value).apply()
+
+    /** Freedive Phase 4 — Plan while listening (240ms debounce, text-only; off by default). */
+    var planWhileListening: Boolean
+        get() = prefs.getBoolean(KEY_PLAN_WHILE_LISTENING, false)
+        set(value) = prefs.edit().putBoolean(KEY_PLAN_WHILE_LISTENING, value).apply()
+
+    /** Freedive Phase 7 — Realtime WebSocket live mode (off by default). */
+    var liveRealtimeEnabled: Boolean
+        get() = prefs.getBoolean(KEY_LIVE_REALTIME, false)
+        set(value) = prefs.edit().putBoolean(KEY_LIVE_REALTIME, value).apply()
+
+    /** Freedive Phase 7 — WebRTC Live Call Sessions (off by default). */
+    var liveSessionsEnabled: Boolean
+        get() = prefs.getBoolean(KEY_LIVE_SESSIONS, false)
+        set(value) = prefs.edit().putBoolean(KEY_LIVE_SESSIONS, value).apply()
+
+    /** OpenAI token for Realtime/Live Sessions (never logged). */
+    fun liveToken(): String {
+        val active = if (useExternalApi) {
+            when {
+                ChatGptResponses.isResponsesBase(externalBaseUrl) -> chatGptAccessToken
+                externalBaseUrl.contains("api.openai.com", ignoreCase = true) -> activeApiKey()
+                externalModelName.trim().startsWith("realtime/", ignoreCase = true) -> activeApiKey()
+                else -> ""
+            }
+        } else {
+            ""
+        }
+        if (active.isNotBlank()) return active.trim()
+        return getKeyForUrl("https://api.openai.com/v1").trim()
+    }
 
     var pauseOnUserTouchEnabled: Boolean
         get() = prefs.getBoolean(KEY_PAUSE_ON_USER_TOUCH, true)
@@ -371,6 +482,16 @@ class AgentPreferences(context: Context) {
         const val KEY_API_KEY_GEMINI = "api_key_gemini"
         const val KEY_MCP_AUTH_TOKEN = "mcp_auth_token"
 
+        // Freedive Phase 6 — OAuth account keys (secrets encrypted via SecurePrefs)
+        private const val KEY_CHATGPT_ACCESS = "chatgpt_oauth_access"
+        private const val KEY_CHATGPT_REFRESH = "chatgpt_oauth_refresh"
+        private const val KEY_CHATGPT_EXPIRES_AT = "chatgpt_oauth_expires_at"
+        private const val KEY_CHATGPT_CLIENT_ID = "chatgpt_oauth_client_id"
+        private const val KEY_CHATGPT_SUBJECT_HASH = "chatgpt_oauth_subject_hash"
+        private const val KEY_CHATGPT_HOST_ID = "chatgpt_oauth_host_id"
+        private const val KEY_CHATGPT_MODEL = "chatgpt_oauth_model"
+        private const val KEY_OPENROUTER_OAUTH_KEY = "openrouter_oauth_key"
+
         private const val KEY_VLM_URL = "vlm_base_url"
         private const val KEY_VLM_MODEL = "vlm_model_name"
         private const val KEY_LOCAL_BACKEND_MODE = "local_backend_mode"
@@ -400,6 +521,13 @@ class AgentPreferences(context: Context) {
         private const val KEY_MCP_BIND_LAN = "mcp_bind_lan"
         private const val KEY_THINKING_LEVELS = "thinking_levels"
         private const val KEY_LIVE_ANNOTATIONS = "live_annotations_enabled"
+        private const val KEY_SHOW_FLOATING_ANSWER = "show_floating_answer_card"
+        private const val KEY_STEP_REVIEW_MODE = "step_review_mode"
+        private const val KEY_MANUAL_NO_MODEL = "manual_no_model_enabled"
+        private const val KEY_KEEP_LISTENING = "keep_listening_after_task"
+        private const val KEY_PLAN_WHILE_LISTENING = "plan_while_listening"
+        private const val KEY_LIVE_REALTIME = "live_realtime_enabled"
+        private const val KEY_LIVE_SESSIONS = "live_sessions_enabled"
         private const val KEY_PAUSE_ON_USER_TOUCH = "pause_on_user_touch_enabled"
         private const val KEY_ACTION_VERIFICATION = "action_verification_enabled"
         private const val KEY_BLOCK_SYSTEM_INSTALLERS = "block_system_installers_enabled"

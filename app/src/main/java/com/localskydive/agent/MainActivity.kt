@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -34,13 +35,27 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.localskydive.agent.accessibility.SkydiveAccessibilityService
+import com.localskydive.agent.auth.AuthOutcome
+import com.localskydive.agent.auth.ChatGptOAuthClient
+import com.localskydive.agent.auth.ChatGptResponses
+import com.localskydive.agent.auth.OAuthCredentialHolder
+import com.localskydive.agent.auth.OAuthLoopbackService
+import com.localskydive.agent.auth.OpenRouterOAuth
+import com.localskydive.agent.auth.OpenRouterOAuthClient
 import com.localskydive.agent.config.AgentPreferences
 import com.localskydive.agent.databinding.ActivityMainBinding
 import com.localskydive.agent.engine.AgentOrchestrator
+import com.localskydive.agent.engine.GeminiNanoClient
 import com.localskydive.agent.engine.LocalBackendMode
 import com.localskydive.agent.engine.LocalServerManager
 import com.localskydive.agent.engine.LocalVlmClient
+import com.localskydive.agent.engine.NanoAvailability
+import com.localskydive.agent.engine.NanoPolicy
 import com.localskydive.agent.engine.ThinkingPolicy
+import com.localskydive.agent.live.LiveCallService
+import com.localskydive.agent.live.RealtimeCloseReason
+import com.localskydive.agent.live.RealtimeLiveController
+import com.localskydive.agent.live.isValidLiveToken
 import com.localskydive.agent.mcp.ExternalMcpClient
 import com.localskydive.agent.mcp.ExternalMcpServer
 import com.localskydive.agent.mcp.LocalMcpServer
@@ -67,9 +82,11 @@ import com.localskydive.agent.voice.TtsSpeaker
 import com.localskydive.agent.voice.VadState
 import com.localskydive.agent.voice.VoiceCommandManager
 import com.localskydive.agent.widget.SkydiveWidgetProvider
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
 import java.util.Locale
 
@@ -81,6 +98,27 @@ class MainActivity : AppCompatActivity() {
     private var voiceManager: VoiceCommandManager? = null
     private var geminiAudio: GeminiAudioTranscriber? = null
     private var voiceMeterJob: Job? = null
+    private var oauthJob: Job? = null
+    private var nanoAvailability: NanoAvailability = NanoAvailability.UNKNOWN
+    private val liveMicLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) launchLiveProjectionConsent()
+        else Toast.makeText(this, "Microphone permission is required for live calls.", Toast.LENGTH_LONG).show()
+    }
+    private val liveProjectionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val data = result.data
+        if (result.resultCode == Activity.RESULT_OK && data != null) {
+            if (!LiveCallService.start(this, data)) {
+                Toast.makeText(this, "Could not start live session — check OpenAI key and permissions.", Toast.LENGTH_LONG).show()
+            }
+        } else {
+            Toast.makeText(this, "Screen sharing permission cancelled.", Toast.LENGTH_SHORT).show()
+        }
+        refreshLiveUi()
+    }
     private var selectedPreset: ModelPreset = ModelCatalog.SICO_GUI_4B_Q4_0
     private val accessibilityComponent by lazy { ComponentName(this, SkydiveAccessibilityService::class.java) }
     private val controlsWait = ControlsWait()
@@ -171,7 +209,9 @@ class MainActivity : AppCompatActivity() {
         setContentView(binding.root)
 
         prefs = AgentPreferences(this)
+        OAuthCredentialHolder.init(applicationContext)
         TtsSpeaker.init(this)
+        LiveCallService.onStateChanged = { runOnUiThread { refreshLiveUi() } }
         geminiAudio = GeminiAudioTranscriber(this)
         try {
             Shizuku.addBinderReceivedListenerSticky(shizukuBinderReceivedListener)
@@ -217,6 +257,8 @@ class MainActivity : AppCompatActivity() {
         refreshPermissionStatuses()
         refreshEncryptionStatusUi()
         refreshScreenReadingStatusUi()
+        refreshAuthUi()
+        refreshLiveUi()
     }
 
     override fun onPause() {
@@ -226,6 +268,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(controlsPollRunnable)
+        oauthJob?.cancel()
+        OAuthLoopbackService.stop(this)
+        LiveCallService.onStateChanged = null
         voiceMeterJob?.cancel()
         voiceManager?.stopListening()
         geminiAudio?.cancelRecording()
@@ -330,6 +375,15 @@ class MainActivity : AppCompatActivity() {
         binding.switchBlockSystemInstallers.isChecked = prefs.blockSystemInstallersEnabled
         binding.switchAdaptiveZoom.isChecked = prefs.adaptiveZoomEnabled
         binding.switchClipboardFallback.isChecked = prefs.clipboardFallbackEnabled
+        binding.switchFloatingAnswerCard.isChecked = prefs.showFloatingAnswerCard
+        binding.switchStepReviewStrict.isChecked = prefs.stepReviewStrict
+        binding.switchManualNoModel.isChecked = prefs.manualModeWithoutModel
+        binding.switchKeepListening.isChecked = prefs.keepListeningAfterTask
+        binding.switchPlanWhileListening.isChecked = prefs.planWhileListening
+        binding.switchLiveRealtime.isChecked = prefs.liveRealtimeEnabled
+        binding.switchLiveSessions.isChecked = prefs.liveSessionsEnabled
+        refreshAuthUi()
+        refreshLiveUi()
         SkydiveOverlays.setAnnotationsEnabled(prefs.liveAnnotationsEnabled)
         refreshEncryptionStatusUi()
         refreshBackendButtonLabel()
@@ -772,6 +826,47 @@ class MainActivity : AppCompatActivity() {
             prefs.clipboardFallbackEnabled = isChecked
         }
 
+        binding.switchFloatingAnswerCard.setOnCheckedChangeListener { _, isChecked ->
+            prefs.showFloatingAnswerCard = isChecked
+        }
+
+        binding.switchStepReviewStrict.setOnCheckedChangeListener { _, isChecked ->
+            prefs.stepReviewStrict = isChecked
+        }
+
+        binding.switchManualNoModel.setOnCheckedChangeListener { _, isChecked ->
+            prefs.manualModeWithoutModel = isChecked
+        }
+
+        binding.switchKeepListening.setOnCheckedChangeListener { _, isChecked ->
+            prefs.keepListeningAfterTask = isChecked
+        }
+
+        binding.switchPlanWhileListening.setOnCheckedChangeListener { _, isChecked ->
+            prefs.planWhileListening = isChecked
+        }
+
+        binding.switchLiveRealtime.setOnCheckedChangeListener { _, isChecked ->
+            prefs.liveRealtimeEnabled = isChecked
+            if (!isChecked) RealtimeLiveController.stop(RealtimeCloseReason.MODEL_CHANGED)
+            refreshLiveUi()
+        }
+
+        binding.switchLiveSessions.setOnCheckedChangeListener { _, isChecked ->
+            prefs.liveSessionsEnabled = isChecked
+            if (!isChecked) LiveCallService.stop()
+            refreshLiveUi()
+        }
+
+        binding.btnLiveSessionToggle.setOnClickListener {
+            if (LiveCallService.active) {
+                LiveCallService.stop()
+                refreshLiveUi()
+            } else {
+                startLiveSessionFlow()
+            }
+        }
+
         binding.btnEnableOverlay.setOnClickListener {
             val intent = Intent(
                 Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
@@ -980,6 +1075,17 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Selected OpenRouter", Toast.LENGTH_SHORT).show()
         }
 
+        binding.btnChatGptLogin.setOnClickListener { startChatGptSignIn() }
+        binding.btnOpenRouterLogin.setOnClickListener { startOpenRouterSignIn() }
+        binding.btnGeminiNano.setOnClickListener { selectGeminiNano() }
+        binding.btnOAuthCancel.setOnClickListener {
+            oauthJob?.cancel()
+            OAuthLoopbackService.stop(this)
+            refreshAuthUi()
+            Toast.makeText(this, "Sign-in cancelled", Toast.LENGTH_SHORT).show()
+        }
+        binding.btnOAuthSignOut.setOnClickListener { showSignOutDialog() }
+
         binding.btnFetchModels.setOnClickListener {
             fetchAndShowModelsDialog()
         }
@@ -1126,6 +1232,10 @@ class MainActivity : AppCompatActivity() {
             } catch (e: Exception) {
                 Toast.makeText(this, "Could not open Notification Settings: ${e.message}", Toast.LENGTH_SHORT).show()
             }
+        }
+
+        binding.btnDefaultAssistant.setOnClickListener {
+            openDefaultAssistantSettings()
         }
 
         // Card 5: MCP Server & External MCP Bridge
@@ -2053,6 +2163,241 @@ class MainActivity : AppCompatActivity() {
             }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    // ===== Freedive Phase 1 — Default Digital Assistant =====
+
+    private fun openDefaultAssistantSettings() {
+        val candidates = listOf(
+            Intent(Settings.ACTION_VOICE_INPUT_SETTINGS),
+            Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS)
+        )
+        for (intent in candidates) {
+            try {
+                startActivity(intent)
+                Toast.makeText(this, "Select LocalSkydive as your Digital Assistant app", Toast.LENGTH_LONG).show()
+                return
+            } catch (_: ActivityNotFoundException) {
+            } catch (_: Exception) {
+            }
+        }
+        Toast.makeText(this, getString(R.string.default_assistant_open_failed), Toast.LENGTH_LONG).show()
+    }
+
+    // ===== Freedive Phase 6 — Browser OAuth (ChatGPT · OpenRouter) + Gemini Nano =====
+
+    private fun refreshAuthUi() {
+        val busy = oauthJob?.isActive == true
+        val chatGpt = prefs.chatGptSignedIn()
+        val openRouter = prefs.openRouterOAuthKey.isNotBlank()
+        binding.btnOAuthCancel.visibility = if (busy) View.VISIBLE else View.GONE
+        binding.btnOAuthSignOut.visibility = if (!busy && (chatGpt || openRouter)) View.VISIBLE else View.GONE
+        binding.txtOAuthStatus.text = when {
+            busy -> getString(R.string.auth_waiting_browser)
+            chatGpt && openRouter -> "Connected: ChatGPT & OpenRouter (encrypted on device)"
+            chatGpt -> "Connected: ChatGPT OAuth (store=false · encrypted on device)"
+            openRouter -> "Connected: OpenRouter temporary key (encrypted on device)"
+            nanoAvailability == NanoAvailability.READY -> "Gemini Nano (ML Kit system model) is ready."
+            else -> "No OAuth account connected."
+        }
+    }
+
+    private fun startChatGptSignIn() {
+        if (oauthJob?.isActive == true) {
+            Toast.makeText(this, "Sign-in already in progress — complete it in your browser.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        oauthJob = lifecycleScope.launch {
+            refreshAuthUi()
+            val outcome = try {
+                ChatGptOAuthClient().signIn(this@MainActivity, prefs)
+            } catch (e: Exception) {
+                AuthOutcome.Failure("Sign-in failed (${e.javaClass.simpleName})")
+            }
+            when (outcome) {
+                is AuthOutcome.Success -> {
+                    prefs.useExternalApi = true
+                    prefs.externalBaseUrl = ChatGptResponses.RESPONSES_URL
+                    prefs.externalSendVision = true
+                    if (outcome.model.isNotBlank()) prefs.externalModelName = outcome.model
+                    applyModeUi(true)
+                    binding.txtVlmHealth.text = "Signed in to ChatGPT Responses ✅"
+                    binding.txtVlmHealth.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_green))
+                    Toast.makeText(this@MainActivity, "Signed in to ChatGPT ✅", Toast.LENGTH_LONG).show()
+                }
+                is AuthOutcome.Failure -> {
+                    binding.txtVlmHealth.text = outcome.message
+                    binding.txtVlmHealth.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_amber))
+                    Toast.makeText(this@MainActivity, outcome.message, Toast.LENGTH_LONG).show()
+                }
+                AuthOutcome.Cancelled -> Toast.makeText(this@MainActivity, "Sign-in cancelled", Toast.LENGTH_SHORT).show()
+            }
+            refreshAuthUi()
+        }
+    }
+
+    private fun startOpenRouterSignIn() {
+        if (oauthJob?.isActive == true) {
+            Toast.makeText(this, "Sign-in already in progress — complete it in your browser.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        oauthJob = lifecycleScope.launch {
+            refreshAuthUi()
+            val outcome = try {
+                OpenRouterOAuthClient().signIn(this@MainActivity, prefs)
+            } catch (e: Exception) {
+                AuthOutcome.Failure("Sign-in failed (${e.javaClass.simpleName})")
+            }
+            when (outcome) {
+                is AuthOutcome.Success -> {
+                    prefs.useExternalApi = true
+                    prefs.externalBaseUrl = OpenRouterOAuth.API_BASE
+                    prefs.externalSendVision = true
+                    if (outcome.model.isNotBlank()) prefs.externalModelName = outcome.model
+                    applyModeUi(true)
+                    binding.txtVlmHealth.text = "Signed in to OpenRouter ✅"
+                    binding.txtVlmHealth.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_green))
+                    Toast.makeText(this@MainActivity, "Signed in to OpenRouter ✅", Toast.LENGTH_LONG).show()
+                }
+                is AuthOutcome.Failure -> {
+                    binding.txtVlmHealth.text = outcome.message
+                    binding.txtVlmHealth.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_amber))
+                    Toast.makeText(this@MainActivity, outcome.message, Toast.LENGTH_LONG).show()
+                }
+                AuthOutcome.Cancelled -> Toast.makeText(this@MainActivity, "Sign-in cancelled", Toast.LENGTH_SHORT).show()
+            }
+            refreshAuthUi()
+        }
+    }
+
+    private fun selectGeminiNano() {
+        if (oauthJob?.isActive == true) return
+        oauthJob = lifecycleScope.launch {
+            binding.txtVlmHealth.text = "⏳ Checking Gemini Nano (ML Kit) availability…"
+            binding.txtVlmHealth.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_blue_soft))
+            val availability = try {
+                withContext(Dispatchers.IO) { GeminiNanoClient().checkAvailability() }
+            } catch (_: Exception) {
+                NanoAvailability.UNKNOWN
+            }
+            nanoAvailability = availability
+            val message = when (availability) {
+                NanoAvailability.READY -> "💫 Gemini Nano (system model) is ready ✅"
+                else -> "Gemini Nano unavailable (${availability.name})"
+            }
+            if (availability == NanoAvailability.READY) {
+                prefs.useExternalApi = true
+                prefs.externalBaseUrl = GeminiNanoClient.BASE_URL
+                prefs.externalModelName = GeminiNanoClient.MODEL_NAME
+                prefs.externalSendVision = false
+                applyModeUi(true)
+            }
+            binding.txtVlmHealth.text = message
+            binding.txtVlmHealth.setTextColor(
+                ContextCompat.getColor(
+                    this@MainActivity,
+                    if (availability == NanoAvailability.READY) R.color.accent_green else R.color.accent_amber
+                )
+            )
+            Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
+            refreshAuthUi()
+        }
+    }
+
+    private fun showSignOutDialog() {
+        val choices = mutableListOf<Pair<String, Boolean>>()
+        if (prefs.chatGptSignedIn()) choices += "Sign out of ChatGPT (revoke session)" to true
+        if (prefs.openRouterOAuthKey.isNotBlank()) choices += "Sign out of OpenRouter (delete temporary key)" to false
+        if (choices.isEmpty()) {
+            Toast.makeText(this, "No OAuth account connected.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Sign out")
+            .setItems(choices.map { it.first }.toTypedArray()) { dialog, which ->
+                dialog.dismiss()
+                performSignOut(choices[which].second)
+            }
+            .setNegativeButton(getString(R.string.auth_cancel), null)
+            .show()
+    }
+
+    private fun performSignOut(chatGpt: Boolean) {
+        oauthJob = lifecycleScope.launch {
+            val activeWasTarget = if (chatGpt) {
+                prefs.useExternalApi && ChatGptResponses.isResponsesBase(prefs.externalBaseUrl)
+            } else {
+                prefs.useExternalApi && prefs.externalBaseUrl.contains("openrouter.ai", ignoreCase = true)
+            }
+            try {
+                withContext(Dispatchers.IO) {
+                    if (chatGpt) ChatGptOAuthClient().signOut(prefs) else OpenRouterOAuthClient().signOut(prefs)
+                }
+            } catch (_: Exception) {
+            }
+            if (activeWasTarget) {
+                prefs.useExternalApi = false
+                applyModeUi(false)
+            }
+            Toast.makeText(this@MainActivity, "Signed out and local tokens cleared.", Toast.LENGTH_LONG).show()
+            refreshAuthUi()
+        }
+    }
+
+    // ===== Freedive Phase 7 — Live & Realtime Sessions =====
+
+    private fun refreshLiveUi() {
+        val realtimeOn = prefs.liveRealtimeEnabled
+        val liveOn = prefs.liveSessionsEnabled
+        val hasToken = isValidLiveToken(prefs.liveToken())
+        val active = LiveCallService.active
+        binding.txtLiveSessionStatus.text = buildString {
+            append("Realtime WS: ")
+            append(if (realtimeOn) "ON" else "Off")
+            if (realtimeOn && !hasToken) append(" (needs OpenAI key)")
+            append(" · Live WebRTC: ")
+            append(if (liveOn) "ON" else "Off")
+            if (liveOn && !hasToken) append(" (needs OpenAI key)")
+            append(" · Session: ")
+            append(if (active) "Active 🔴" else "Idle")
+        }
+        binding.btnLiveSessionToggle.text = getString(
+            if (active) R.string.live_end_session else R.string.live_start_session
+        )
+        binding.btnLiveSessionToggle.backgroundTintList = ColorStateList.valueOf(
+            ContextCompat.getColor(this, if (active) R.color.accent_red_deep else R.color.bg_input)
+        )
+    }
+
+    private fun startLiveSessionFlow() {
+        if (!prefs.liveSessionsEnabled) {
+            Toast.makeText(this, "Enable \"Live Call Sessions (GPT-Live WebRTC)\" first.", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (!isValidLiveToken(prefs.liveToken())) {
+            Toast.makeText(this, "Add an OpenAI API key or sign in with ChatGPT first.", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            liveMicLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            return
+        }
+        launchLiveProjectionConsent()
+    }
+
+    private fun launchLiveProjectionConsent() {
+        val mpm = getSystemService(MediaProjectionManager::class.java)
+        if (mpm == null) {
+            Toast.makeText(this, "Screen capture is unavailable on this device.", Toast.LENGTH_LONG).show()
+            return
+        }
+        try {
+            liveProjectionLauncher.launch(mpm.createScreenCaptureIntent())
+        } catch (_: Exception) {
+            Toast.makeText(this, "Could not request screen sharing permission.", Toast.LENGTH_LONG).show()
+        }
     }
 
     companion object {

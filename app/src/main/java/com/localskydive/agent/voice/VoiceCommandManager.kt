@@ -18,7 +18,12 @@ class VoiceCommandManager(
     private val onFinalText: (String) -> Unit,
     private val onError: (String) -> Unit,
     private val onRmsPercent: (Int) -> Unit = {},
-    private val onNeedSystemDialogFallback: (() -> Unit)? = null
+    private val onNeedSystemDialogFallback: (() -> Unit)? = null,
+    /**
+     * Freedive Phase 4 — Called on NO_MATCH / SPEECH_TIMEOUT before the default error message.
+     * Return true if continuous voice handled it (restart within 2 min budget or stop).
+     */
+    private val onRecognizerSilence: (() -> Boolean)? = null
 ) {
     private var recognizer: SpeechRecognizer? = null
     private var isListening = false
@@ -92,6 +97,13 @@ class VoiceCommandManager(
                     cancelWatchdog()
                     isListening = false
                     onListeningStateChanged(false)
+
+                    // Freedive Phase 4 — Continuous listening: silence/timeout handled by coordinator.
+                    if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                        if (onRecognizerSilence?.invoke() == true) {
+                            return
+                        }
+                    }
 
                     if (preferOffline && !retriedOnlineFallback && error in setOf(
                             SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE,

@@ -7,9 +7,17 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
+import com.localskydive.agent.accessibility.ScreenSnapshot
 import com.localskydive.agent.accessibility.SkydiveAccessibilityService
+import com.localskydive.agent.accessibility.UiElement
+import com.localskydive.agent.config.AgentPreferences
+import com.localskydive.agent.localtools.LocalMathEngine
+import com.localskydive.agent.localtools.LocalUnitConverter
+import com.localskydive.agent.localtools.LocalWorldClock
 import com.localskydive.agent.memory.TaskLedgerStore
+import com.localskydive.agent.overlay.PointerOverlay
 import com.localskydive.agent.safety.SafetyGuard
+import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -19,7 +27,9 @@ data class FastPathResult(
     val message: String,
     val latencyMs: Long = 0L,
     val continueWithVlm: Boolean = false,
-    val autoTapSendButton: Boolean = false
+    val autoTapSendButton: Boolean = false,
+    /** Freedive Phase 3: optional status badge (e.g., "✋ Manual · 12ms"). */
+    val badge: String = ""
 )
 
 class FastPathRouter(private val context: Context) {
@@ -86,6 +96,27 @@ class FastPathRouter(private val context: Context) {
         if (SafetyGuard.isStopCommand(cmd)) {
             SafetyGuard.requestCancel()
             return FastPathResult(true, "تم إيقاف التنفيذ فوراً.", elapsed(start))
+        }
+
+        // 1.5. Freedive Phase 1 — Instant offline local tools (0 tokens / no network):
+        // unit conversion · math/percentages · world clock & timezone meeting conversion.
+        LocalUnitConverter.answer(cmd)?.let { answer ->
+            return FastPathResult(true, answer, elapsed(start))
+        }
+        LocalMathEngine.calculate(cmd)?.let { answer ->
+            return FastPathResult(true, answer, elapsed(start))
+        }
+        LocalWorldClock.answer(cmd)?.let { answer ->
+            return FastPathResult(true, answer, elapsed(start))
+        }
+
+        // 1.6 Freedive Phase 3 — Manual mode without model (0 tokens): tap/type/scroll until/point to
+        // + chains up to 6 steps via "then" / "ثم" / "->" / "→". Auto-stops on app/window change.
+        if (AgentPreferences(context).manualModeWithoutModel) {
+            val manualSteps = ManualCommandParser.parse(cmd)
+            if (manualSteps != null) {
+                return runManualChain(manualSteps, service, safetyEnabled, start)
+            }
         }
 
         // 2. Device & installed app info queries (instant, zero model)
@@ -521,5 +552,223 @@ class FastPathRouter(private val context: Context) {
         return connectors.any { l.contains(it) }
     }
 
+    // ===== Freedive Phase 3 — Manual Chained Commands (0 tokens, offline) =====
+
+    private suspend fun runManualChain(
+        steps: List<ManualStep>,
+        service: SkydiveAccessibilityService,
+        safetyEnabled: Boolean,
+        start: Long
+    ): FastPathResult {
+        val appCtx = context.applicationContext
+        val first = service.captureScreenSnapshot()
+        val startPkg = first.packageName
+        val startWin = first.windowGeneration
+        val done = mutableListOf<String>()
+        var snapshot = first
+        for ((idx, step) in steps.withIndex()) {
+            if (SafetyGuard.isCancelled()) {
+                return FastPathResult(
+                    handled = true,
+                    message = "🛑 Manual mode cancelled.\n" + manualSummary(done),
+                    latencyMs = elapsed(start),
+                    badge = "✋ Manual · ${elapsed(start)}ms"
+                )
+            }
+            ManualSafetyGate.blockedReason(snapshot, step, safetyEnabled)?.let { reason ->
+                return manualChainBlocked(steps, idx, reason, done, start)
+            }
+            val stop = ManualCommandParser.chainStopReason(startPkg, startWin, snapshot.packageName, snapshot.windowGeneration)
+            if (stop != ManualChainStop.NONE) {
+                return manualChainStopped(steps, idx, stop, startPkg, snapshot.packageName, done, start)
+            }
+            when (val result = executeManualStep(appCtx, service, snapshot, step, safetyEnabled)) {
+                is ManualStepOutcome.Done -> done.add("${idx + 1}. ${result.message}")
+                is ManualStepOutcome.Failed -> return FastPathResult(
+                    handled = true,
+                    message = "⚠️ Step ${idx + 1}/${steps.size} failed (${step.describe()}): ${result.message}\n" + manualSummary(done),
+                    latencyMs = elapsed(start),
+                    badge = "✋ Manual · ${elapsed(start)}ms"
+                )
+                is ManualStepOutcome.Blocked -> return manualChainBlocked(steps, idx, result.reason, done, start)
+            }
+            if (idx < steps.lastIndex) {
+                delay(540L)
+                snapshot = service.captureScreenSnapshot()
+            }
+        }
+        return FastPathResult(
+            handled = true,
+            message = "✋ Manual mode (${steps.size} step(s) · 0 tokens):\n" + manualSummary(done),
+            latencyMs = elapsed(start),
+            badge = "✋ Manual · ${elapsed(start)}ms"
+        )
+    }
+
+    private fun manualSummary(done: List<String>): String =
+        if (done.isEmpty()) "No steps were executed." else done.joinToString("\n")
+
+    private fun manualChainBlocked(
+        steps: List<ManualStep>,
+        idx: Int,
+        reason: String,
+        done: List<String>,
+        start: Long
+    ): FastPathResult {
+        AgentOrchestrator.logEvent(
+            "🛡️ [Manual] Blocked at step ${idx + 1}/${steps.size} (${steps[idx].describe()}): $reason — no action performed"
+        )
+        return FastPathResult(
+            handled = true,
+            message = "🛡️ Step ${idx + 1}/${steps.size} (${steps[idx].describe()}) blocked by safety guard: $reason\nNo action performed.\n" + manualSummary(done),
+            latencyMs = elapsed(start),
+            badge = "🛡️ Manual · Blocked · ${elapsed(start)}ms"
+        )
+    }
+
+    private fun manualChainStopped(
+        steps: List<ManualStep>,
+        idx: Int,
+        stop: ManualChainStop,
+        startPkg: String,
+        currentPkg: String,
+        done: List<String>,
+        start: Long
+    ): FastPathResult {
+        val why = when (stop) {
+            ManualChainStop.APP_CHANGED -> "App changed ($startPkg → $currentPkg)"
+            ManualChainStop.WINDOW_CHANGED -> "Active window changed"
+            ManualChainStop.NONE -> ""
+        }
+        return FastPathResult(
+            handled = true,
+            message = "⛔ Chain stopped at step ${idx + 1}/${steps.size}: $why.\n" + manualSummary(done),
+            latencyMs = elapsed(start),
+            badge = "✋ Manual · Stopped · ${elapsed(start)}ms"
+        )
+    }
+
+    private sealed class ManualStepOutcome {
+        data class Done(val message: String) : ManualStepOutcome()
+        data class Failed(val message: String) : ManualStepOutcome()
+        data class Blocked(val reason: String) : ManualStepOutcome()
+    }
+
+    private suspend fun executeManualStep(
+        appCtx: Context,
+        service: SkydiveAccessibilityService,
+        snapshot: ScreenSnapshot,
+        step: ManualStep,
+        safetyEnabled: Boolean
+    ): ManualStepOutcome {
+        return when (step.kind) {
+            ManualStepKind.TAP -> {
+                val el = manualFindTarget(snapshot, step.label)
+                if (el == null) {
+                    ManualStepOutcome.Failed("Could not find element \"${step.label}\" on screen")
+                } else {
+                    val target = snapshot.findClickableTarget(el)
+                    ManualSafetyGate.blockedReason(snapshot, step, safetyEnabled, target.displayLabel)?.let {
+                        return ManualStepOutcome.Blocked(it)
+                    }
+                    val ok = service.tapAt(target.tapCenterX.toFloat(), target.tapCenterY.toFloat())
+                    if (ok) ManualStepOutcome.Done("Tap \"${step.label}\" (${target.bestLogLabel.take(30)})")
+                    else ManualStepOutcome.Failed("Could not tap \"${step.label}\"")
+                }
+            }
+            ManualStepKind.TYPE -> {
+                val fields = snapshot.elements.filter { it.editable && !it.isPassword }
+                val field = when {
+                    step.label.isBlank() -> fields.firstOrNull { it.isFocused } ?: fields.firstOrNull()
+                    else -> fields.firstOrNull {
+                        it.displayLabel.isNotBlank() && (
+                            it.displayLabel.contains(step.label, ignoreCase = true) ||
+                                step.label.contains(it.displayLabel, ignoreCase = true)
+                            )
+                    } ?: fields.firstOrNull { it.text.contains(step.label, ignoreCase = true) }
+                        ?: snapshot.findBestMatch(step.label)?.takeIf { it.editable && !it.isPassword }
+                }
+                if (field == null) {
+                    ManualStepOutcome.Failed("Could not find text field \"${step.label}\"")
+                } else {
+                    ManualSafetyGate.blockedReason(snapshot, step, safetyEnabled, field.displayLabel)?.let {
+                        return ManualStepOutcome.Blocked(it)
+                    }
+                    if (!field.isFocused) {
+                        service.tapAt(field.tapCenterX.toFloat(), field.tapCenterY.toFloat())
+                        delay(320L)
+                    }
+                    val ok = service.typeText(step.text)
+                    if (ok) ManualStepOutcome.Done("Type \"${step.text}\" into \"${step.label.ifBlank { field.bestLogLabel.take(24) }}\"")
+                    else ManualStepOutcome.Failed("Could not type into \"${step.label.ifBlank { field.bestLogLabel.take(24) }}\"")
+                }
+            }
+            ManualStepKind.POINT -> {
+                val el = manualFindTarget(snapshot, step.label)
+                if (el == null) {
+                    ManualStepOutcome.Failed("Could not find \"${step.label}\" to point to")
+                } else {
+                    ManualSafetyGate.blockedReason(snapshot, step, safetyEnabled, el.displayLabel)?.let {
+                        return ManualStepOutcome.Blocked(it)
+                    }
+                    PointerOverlay.show(appCtx, el.effectiveBounds, step.label, 4000L)
+                    ManualStepOutcome.Done("Point to \"${step.label}\" (${el.bestLogLabel.take(30)})")
+                }
+            }
+            ManualStepKind.SCROLL_UNTIL -> scrollUntilManual(appCtx, service, snapshot, step, safetyEnabled)
+        }
+    }
+
+    private suspend fun scrollUntilManual(
+        appCtx: Context,
+        service: SkydiveAccessibilityService,
+        first: ScreenSnapshot,
+        step: ManualStep,
+        safetyEnabled: Boolean
+    ): ManualStepOutcome {
+        var snapshot = first
+        val startPkg = first.packageName
+        val startWin = first.windowGeneration
+        for (attempt in 0..MANUAL_MAX_SCROLLS) {
+            val hit = manualFindTarget(snapshot, step.label)
+            if (hit != null) {
+                ManualSafetyGate.blockedReason(snapshot, step, safetyEnabled, hit.displayLabel)?.let {
+                    return ManualStepOutcome.Blocked(it)
+                }
+                PointerOverlay.show(appCtx, hit.effectiveBounds, step.label, 4000L)
+                return ManualStepOutcome.Done("Scrolled ${step.direction} until \"${step.label}\"" +
+                    " (found ${hit.bestLogLabel.take(30)} after $attempt scroll(s))")
+            }
+            if (attempt == MANUAL_MAX_SCROLLS) break
+            ManualSafetyGate.blockedReason(snapshot, step, safetyEnabled)?.let {
+                return ManualStepOutcome.Blocked(it)
+            }
+            service.scroll(step.direction, distanceFraction = 0.42f, durationMs = 420L)
+            delay(520L)
+            val next = service.captureScreenSnapshot()
+            when (ManualCommandParser.chainStopReason(startPkg, startWin, next.packageName, next.windowGeneration)) {
+                ManualChainStop.APP_CHANGED -> return ManualStepOutcome.Failed("App changed while scrolling to \"${step.label}\"")
+                ManualChainStop.WINDOW_CHANGED -> return ManualStepOutcome.Failed("Window changed while scrolling to \"${step.label}\"")
+                ManualChainStop.NONE -> {}
+            }
+            snapshot = next
+        }
+        return ManualStepOutcome.Failed("\"${step.label}\" did not appear after $MANUAL_MAX_SCROLLS scrolls")
+    }
+
+    private fun manualFindTarget(snapshot: ScreenSnapshot, label: String): UiElement? {
+        if (label.isBlank()) return null
+        snapshot.findBestMatch(label)?.let { return it }
+        val q = label.trim().lowercase()
+        return snapshot.elements.firstOrNull {
+            !it.isPassword && it.displayLabel.isNotBlank() &&
+                (it.displayLabel.trim().lowercase().contains(q) || q.contains(it.displayLabel.trim().lowercase()))
+        }
+    }
+
     private fun elapsed(start: Long): Long = System.currentTimeMillis() - start
+
+    companion object {
+        private const val MANUAL_MAX_SCROLLS = 8
+    }
 }

@@ -783,6 +783,34 @@
                             android:textColor="@color/text_primary"
                             android:textSize="11sp" />
                     </LinearLayout>
+
+                    <!-- Freedive Phase 1 — Default Digital Assistant -->
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:background="@drawable/bg_subcard_box"
+                        android:gravity="center_vertical"
+                        android:orientation="vertical"
+                        android:padding="10dp">
+
+                        <Button
+                            android:id="@+id/btnDefaultAssistant"
+                            android:layout_width="match_parent"
+                            android:layout_height="40dp"
+                            android:backgroundTint="@color/bg_input"
+                            android:text="@string/btn_default_assistant"
+                            android:textColor="@color/text_primary"
+                            android:textSize="12sp" />
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="4dp"
+                            android:text="@string/default_assistant_hint"
+                            android:textColor="@color/text_secondary"
+                            android:textSize="11sp" />
+                    </LinearLayout>
                 </LinearLayout>
 
                 <!-- ============ CARD 2: Deep Screen Reading (NEW v2.1.0) ============ -->
@@ -1303,6 +1331,102 @@
                                 android:layout_weight="1"
                                 android:text="OpenRouter"
                                 android:textSize="11sp" />
+                        </LinearLayout>
+                    </LinearLayout>
+
+                    <!-- Freedive Phase 6 — Browser OAuth (ChatGPT · OpenRouter) + Gemini Nano (ML Kit) -->
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:background="@drawable/bg_subcard_box"
+                        android:orientation="vertical"
+                        android:padding="10dp">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="🔐 Account Sign-In &amp; On-Device System Model"
+                            android:textColor="@color/text_primary"
+                            android:textSize="12sp"
+                            android:textStyle="bold" />
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="6dp"
+                            android:orientation="horizontal">
+
+                            <Button
+                                android:id="@+id/btnChatGptLogin"
+                                android:layout_width="0dp"
+                                android:layout_height="38dp"
+                                android:layout_marginEnd="3dp"
+                                android:layout_weight="1"
+                                android:backgroundTint="@color/bg_input"
+                                android:text="@string/auth_chatgpt_login"
+                                android:textColor="@color/text_primary"
+                                android:textSize="11sp" />
+
+                            <Button
+                                android:id="@+id/btnOpenRouterLogin"
+                                android:layout_width="0dp"
+                                android:layout_height="38dp"
+                                android:layout_marginStart="3dp"
+                                android:layout_weight="1"
+                                android:backgroundTint="@color/bg_input"
+                                android:text="@string/auth_openrouter_login"
+                                android:textColor="@color/text_primary"
+                                android:textSize="11sp" />
+                        </LinearLayout>
+
+                        <Button
+                            android:id="@+id/btnGeminiNano"
+                            android:layout_width="match_parent"
+                            android:layout_height="38dp"
+                            android:layout_marginTop="6dp"
+                            android:backgroundTint="@color/bg_input"
+                            android:text="@string/auth_gemini_nano"
+                            android:textColor="@color/text_primary"
+                            android:textSize="11sp" />
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="6dp"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal">
+
+                            <TextView
+                                android:id="@+id/txtOAuthStatus"
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:text="No OAuth account connected."
+                                android:textColor="@color/text_secondary"
+                                android:textSize="11sp" />
+
+                            <Button
+                                android:id="@+id/btnOAuthCancel"
+                                android:layout_width="wrap_content"
+                                android:layout_height="34dp"
+                                android:layout_marginStart="6dp"
+                                android:backgroundTint="@color/bg_input"
+                                android:text="@string/auth_cancel"
+                                android:textColor="@color/text_primary"
+                                android:textSize="11sp"
+                                android:visibility="gone" />
+
+                            <Button
+                                android:id="@+id/btnOAuthSignOut"
+                                android:layout_width="wrap_content"
+                                android:layout_height="34dp"
+                                android:layout_marginStart="6dp"
+                                android:backgroundTint="@color/bg_input"
+                                android:text="@string/auth_sign_out"
+                                android:textColor="@color/text_primary"
+                                android:textSize="11sp"
+                                android:visibility="gone" />
                         </LinearLayout>
                     </LinearLayout>
 
@@ -2072,6 +2196,144 @@
                         android:textColor="@color/text_secondary"
                         android:textSize="12sp"
                         app:switchPadding="10dp" />
+
+                    <!-- Freedive Phases 2, 3, 4 Controls -->
+                    <androidx.appcompat.widget.SwitchCompat
+                        android:id="@+id/switchFloatingAnswerCard"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:checked="true"
+                        android:minHeight="44dp"
+                        android:text="@string/toggle_floating_answer_card"
+                        android:textColor="@color/text_primary"
+                        android:textSize="12sp"
+                        app:switchPadding="10dp" />
+
+                    <androidx.appcompat.widget.SwitchCompat
+                        android:id="@+id/switchStepReviewStrict"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:checked="false"
+                        android:minHeight="44dp"
+                        android:text="@string/toggle_step_review_strict"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="12sp"
+                        app:switchPadding="10dp" />
+
+                    <androidx.appcompat.widget.SwitchCompat
+                        android:id="@+id/switchManualNoModel"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:checked="false"
+                        android:minHeight="44dp"
+                        android:text="@string/toggle_manual_no_model"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="12sp"
+                        app:switchPadding="10dp" />
+
+                    <androidx.appcompat.widget.SwitchCompat
+                        android:id="@+id/switchKeepListening"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:checked="false"
+                        android:minHeight="44dp"
+                        android:text="@string/toggle_keep_listening"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="12sp"
+                        app:switchPadding="10dp" />
+
+                    <androidx.appcompat.widget.SwitchCompat
+                        android:id="@+id/switchPlanWhileListening"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:checked="false"
+                        android:minHeight="44dp"
+                        android:text="@string/toggle_plan_while_listening"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="12sp"
+                        app:switchPadding="10dp" />
+
+                    <!-- Freedive Phase 7 — Live & Realtime Sessions -->
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="10dp"
+                        android:background="@drawable/bg_subcard_box"
+                        android:orientation="vertical"
+                        android:padding="10dp">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="@string/live_section_title"
+                            android:textColor="@color/text_primary"
+                            android:textSize="13sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="4dp"
+                            android:text="@string/live_privacy_warning"
+                            android:textColor="@color/text_secondary"
+                            android:textSize="11sp" />
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="4dp"
+                            android:text="@string/live_cost_warning"
+                            android:textColor="@color/accent_amber"
+                            android:textSize="11sp" />
+
+                        <androidx.appcompat.widget.SwitchCompat
+                            android:id="@+id/switchLiveRealtime"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="6dp"
+                            android:checked="false"
+                            android:minHeight="44dp"
+                            android:text="@string/live_realtime_toggle"
+                            android:textColor="@color/text_primary"
+                            android:textSize="11sp"
+                            app:switchPadding="10dp" />
+
+                        <androidx.appcompat.widget.SwitchCompat
+                            android:id="@+id/switchLiveSessions"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:checked="false"
+                            android:minHeight="44dp"
+                            android:text="@string/live_sessions_toggle"
+                            android:textColor="@color/text_primary"
+                            android:textSize="11sp"
+                            app:switchPadding="10dp" />
+
+                        <TextView
+                            android:id="@+id/txtLiveSessionStatus"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="4dp"
+                            android:text="@string/live_status_off"
+                            android:textColor="@color/text_secondary"
+                            android:textSize="11sp" />
+
+                        <Button
+                            android:id="@+id/btnLiveSessionToggle"
+                            android:layout_width="match_parent"
+                            android:layout_height="40dp"
+                            android:layout_marginTop="6dp"
+                            android:backgroundTint="@color/bg_input"
+                            android:text="@string/live_start_session"
+                            android:textColor="@color/text_primary"
+                            android:textSize="12sp" />
+                    </LinearLayout>
 
                     <View
                         android:layout_width="match_parent"

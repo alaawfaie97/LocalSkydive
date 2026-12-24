@@ -14,6 +14,7 @@ import com.localskydive.agent.auth.OAuthPkce
 import com.localskydive.agent.auth.OAuthProtocolException
 import com.localskydive.agent.auth.OpenRouterOAuth
 import com.localskydive.agent.auth.parseLoginCallback
+import com.localskydive.agent.engine.GeminiNanoClient
 import com.localskydive.agent.engine.LocalVlmClient
 import com.localskydive.agent.engine.NanoAvailability
 import com.localskydive.agent.engine.NanoFeature
@@ -23,6 +24,7 @@ import com.localskydive.agent.engine.NanoStatusProbe
 import com.localskydive.agent.engine.VlmAction
 import com.google.mlkit.genai.common.GenAiException
 import com.google.mlkit.genai.prompt.Candidate
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import org.json.JSONObject
@@ -797,5 +799,36 @@ class OAuthAndResponsesProtocolTest {
         assertTrue(clean.action is VlmAction.Error)
         val cleanMsg = (clean.action as VlmAction.Error).message
         assertFalse("Clean request must not be rejected as injection: $cleanMsg", cleanMsg.contains("Speculative request rejected"))
+    }
+
+    @Test
+    fun nanoProbeAvailability_catchesError_andRethrowsCancellation() {
+        val errorProbe = object : NanoStatusProbe {
+            override suspend fun status(): NanoFeature? {
+                throw NoSuchMethodError("simulated suspend SAM collision")
+            }
+        }
+        assertEquals(NanoAvailability.UNKNOWN, runBlocking { NanoPolicy.probeAvailability(errorProbe) })
+
+        val cancelProbe = object : NanoStatusProbe {
+            override suspend fun status(): NanoFeature? {
+                throw CancellationException("cancelled")
+            }
+        }
+        try {
+            runBlocking { NanoPolicy.probeAvailability(cancelProbe) }
+            fail("Expected CancellationException to be rethrown")
+        } catch (_: CancellationException) {
+            // expected
+        }
+    }
+
+    @Test
+    fun geminiNanoClient_checkAvailability_completesCleanlyOnJvm() {
+        val availability = runBlocking { GeminiNanoClient().checkAvailability() }
+        assertTrue(
+            "Expected UNAVAILABLE or UNKNOWN on JVM without ML Kit runtime, got $availability",
+            availability == NanoAvailability.UNAVAILABLE || availability == NanoAvailability.UNKNOWN
+        )
     }
 }

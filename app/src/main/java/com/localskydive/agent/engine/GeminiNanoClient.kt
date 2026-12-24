@@ -84,7 +84,7 @@ object NanoPolicy {
         nanoAvailability(probe.status())
     } catch (e: CancellationException) {
         throw e
-    } catch (_: Exception) {
+    } catch (_: Throwable) {
         NanoAvailability.UNKNOWN
     }
 
@@ -159,16 +159,23 @@ object NanoPolicy {
 /** غلاف أندرويد لـGemini Nano عبر ML Kit (بلا GGUF · بلا تنزيل تلقائي · بلا لمس llama.cpp). */
 class GeminiNanoClient {
 
-    private val probe = NanoStatusProbe {
+    // Anonymous object + dedicated suspend method avoids a Kotlin 1.9.22 suspend SAM class collision.
+    private val probe = object : NanoStatusProbe {
+        override suspend fun status(): NanoFeature = checkFeatureStatus()
+    }
+
+    private suspend fun checkFeatureStatus(): NanoFeature {
         val model = try {
             Generation.getClient()
         } catch (_: Throwable) {
-            return@NanoStatusProbe NanoFeature.UNAVAILABLE
+            return NanoFeature.UNAVAILABLE
         }
-        try {
+        return try {
             val status = withTimeoutOrNull(STATUS_TIMEOUT_MS) { model.checkStatus() }
             if (status == null) NanoFeature.UNKNOWN else NanoPolicy.nanoFeatureOfStatus(status)
-        } catch (_: Exception) {
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
             NanoFeature.UNKNOWN
         } finally {
             try {

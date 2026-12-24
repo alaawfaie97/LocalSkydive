@@ -87,6 +87,7 @@ import com.localskydive.agent.voice.TtsSpeaker
 import com.localskydive.agent.voice.VadState
 import com.localskydive.agent.voice.VoiceCommandManager
 import com.localskydive.agent.widget.SkydiveWidgetProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -2349,34 +2350,53 @@ class MainActivity : AppCompatActivity() {
     private fun selectGeminiNano() {
         if (oauthJob?.isActive == true) return
         oauthJob = lifecycleScope.launch {
-            binding.txtVlmHealth.text = "⏳ Checking Gemini Nano (ML Kit) availability…"
-            binding.txtVlmHealth.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_blue_soft))
-            val availability = try {
-                withContext(Dispatchers.IO) { GeminiNanoClient().checkAvailability() }
-            } catch (_: Exception) {
-                NanoAvailability.UNKNOWN
-            }
-            nanoAvailability = availability
-            val message = when (availability) {
-                NanoAvailability.READY -> "💫 Gemini Nano (system model) is ready ✅"
-                else -> "Gemini Nano unavailable (${availability.name})"
-            }
-            if (availability == NanoAvailability.READY) {
-                prefs.useExternalApi = true
-                prefs.externalBaseUrl = GeminiNanoClient.BASE_URL
-                prefs.externalModelName = GeminiNanoClient.MODEL_NAME
-                prefs.externalSendVision = false
-                applyModeUi(true)
-            }
-            binding.txtVlmHealth.text = message
-            binding.txtVlmHealth.setTextColor(
-                ContextCompat.getColor(
-                    this@MainActivity,
-                    if (availability == NanoAvailability.READY) R.color.accent_green else R.color.accent_amber
+            try {
+                binding.txtVlmHealth.text = "⏳ Checking Gemini Nano (ML Kit) availability…"
+                binding.txtVlmHealth.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_blue_soft))
+                val availability = try {
+                    withContext(Dispatchers.IO) { GeminiNanoClient().checkAvailability() }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    AgentOrchestrator.logEvent("❌ [Gemini Nano] Availability check failed: ${t.javaClass.simpleName}: ${t.message}")
+                    val errMsg = "❌ Gemini Nano check failed (${t.javaClass.simpleName})"
+                    nanoAvailability = NanoAvailability.UNKNOWN
+                    binding.txtVlmHealth.text = errMsg
+                    binding.txtVlmHealth.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_amber))
+                    Toast.makeText(this@MainActivity, errMsg, Toast.LENGTH_LONG).show()
+                    return@launch
+                }
+                nanoAvailability = availability
+                val message = when (availability) {
+                    NanoAvailability.READY -> "💫 Gemini Nano (system model) is ready ✅"
+                    else -> "Gemini Nano unavailable (${availability.name})"
+                }
+                if (availability == NanoAvailability.READY) {
+                    prefs.useExternalApi = true
+                    prefs.externalBaseUrl = GeminiNanoClient.BASE_URL
+                    prefs.externalModelName = GeminiNanoClient.MODEL_NAME
+                    prefs.externalSendVision = false
+                    applyModeUi(true)
+                }
+                binding.txtVlmHealth.text = message
+                binding.txtVlmHealth.setTextColor(
+                    ContextCompat.getColor(
+                        this@MainActivity,
+                        if (availability == NanoAvailability.READY) R.color.accent_green else R.color.accent_amber
+                    )
                 )
-            )
-            Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
-            refreshAuthUi()
+                Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
+                refreshAuthUi()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                AgentOrchestrator.logEvent("❌ [Gemini Nano] Selection error: ${t.javaClass.simpleName}: ${t.message}")
+                val errMsg = "❌ Gemini Nano error (${t.javaClass.simpleName})"
+                nanoAvailability = NanoAvailability.UNKNOWN
+                binding.txtVlmHealth.text = errMsg
+                binding.txtVlmHealth.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_amber))
+                Toast.makeText(this@MainActivity, errMsg, Toast.LENGTH_LONG).show()
+            }
         }
     }
 

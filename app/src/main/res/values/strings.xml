@@ -115,4 +115,26 @@
     <string name="live_call_notification_title">🔴 LocalSkydive Live Session</string>
     <string name="live_call_notification_text">Screen and audio are streaming to OpenAI during this session — tap Stop Session to end immediately.</string>
     <string name="live_call_stop">⏹ Stop Session</string>
+
+    <!-- Ground-truth RunTrace: per-step screenshots + drawn taps + UI tree + optional MP4 + ZIP export -->
+    <string name="run_trace_title">📦 Run Trace Diagnostics (screenshots + tap overlays + UI tree + optional MP4)</string>
+    <string name="run_trace_none">No recorded run yet — every command creates a trace folder in filesDir/runs/.</string>
+    <string name="run_trace_video_off">🎥 Record screen during run: Off</string>
+    <string name="run_trace_video_on">🎥 Record screen during run: Armed (tap to stop)</string>
+    <string name="run_trace_export">📦 Export Run Trace (ZIP)</string>
+    <string name="run_trace_export_busy">⏳ Preparing ZIP…</string>
+    <string name="run_trace_channel_title">Run Trace Screen Recording</string>
+    <string name="run_trace_notification_title">🎥 LocalSkydive — Run Screen Recording</string>
+    <string name="run_trace_notification_idle">Ready: recording starts automatically on the next run</string>
+    <string name="run_trace_notification_recording">🔴 Recording screen for the active run…</string>
+    <string name="run_trace_notification_stop">Stop recording</string>
+    <string name="step_review_title">🛡️ Step Review Mode</string>
+    <string name="step_review_off">Off</string>
+    <string name="step_review_quick">Quick</string>
+    <string name="step_review_strict">Strict</string>
+    <string name="ink_style_title">🎨 Default Drawing Style (draw_ink)</string>
+    <string name="ink_style_default">Standard</string>
+    <string name="ink_style_fine">Fine</string>
+    <string name="ink_style_bold">Bold</string>
+    <string name="canvas_stylus_toggle">Draw on Notes/PENUP canvas using Shizuku stylus gestures (falls back to floating ink page if unavailable)</string>
 </resources>

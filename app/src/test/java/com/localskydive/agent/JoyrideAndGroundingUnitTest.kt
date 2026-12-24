@@ -96,7 +96,7 @@ class JoyrideAndGroundingUnitTest {
         assertTrue(SafetyGuard.isSystemPermissionOrInstaller("com.google.android.packageinstaller"))
         assertTrue(SafetyGuard.isSystemPermissionOrInstaller("com.samsung.android.packageinstaller"))
         assertTrue(SafetyGuard.isSystemPermissionOrInstaller("  COM.GOOGLE.ANDROID.PACKAGEINSTALLER  "))
-        assertFalse(SafetyGuard.isSystemPermissionOrInstaller("com.snapchat.android"))
+        assertFalse(SafetyGuard.isSystemPermissionOrInstaller("com.example.notes"))
         assertFalse(SafetyGuard.isSystemPermissionOrInstaller(null))
 
         assertEquals(
@@ -249,7 +249,7 @@ class JoyrideAndGroundingUnitTest {
     @Test
     fun windowPolicy_passiveSystemChromeForegroundSelectionAndEventGuards() {
         val selfPkg = "com.localskydive.agent"
-        val snapPkg = "com.snapchat.android"
+        val snapPkg = "com.example.notes"
         val sysUi = WindowPolicy.SYSTEM_UI_PACKAGE
         val edgePkg = "com.samsung.android.app.cocktailbarservice"
 
@@ -264,7 +264,7 @@ class JoyrideAndGroundingUnitTest {
         assertFalse(WindowPolicy.isPassiveSystemChrome(WindowPolicy.WINDOW_TYPE_SYSTEM, sysUi, isFocused = false, isActive = false, isSystemNavigationPanel = true))
         assertFalse(WindowPolicy.isPassiveSystemChrome(WindowPolicy.WINDOW_TYPE_APPLICATION, snapPkg, isFocused = false, isActive = false, isSystemNavigationPanel = false))
 
-        // Foreground selection: Snapchat stays foreground despite passive SystemUI bars, overlays, IME, or unfocused self overlay.
+        // Foreground selection: app stays foreground despite passive SystemUI bars, overlays, IME, or unfocused self overlay.
         val snapWithChrome = listOf(
             WindowPolicy.WindowCandidate(sysUi, WindowPolicy.WINDOW_TYPE_SYSTEM, isFocused = false, isActive = false),
             WindowPolicy.WindowCandidate(edgePkg, WindowPolicy.WINDOW_TYPE_SYSTEM, isFocused = false, isActive = false),
@@ -437,7 +437,7 @@ class JoyrideAndGroundingUnitTest {
     @Test
     fun screenVerifier_fuzzyMatchingAncestorPromotionAndLoopDetection() {
         val snap = ScreenVerifier.SnapshotView(
-            packageName = "com.snapchat.android",
+            packageName = "com.example.notes",
             screenWidth = 1080,
             screenHeight = 2400,
             elements = listOf(

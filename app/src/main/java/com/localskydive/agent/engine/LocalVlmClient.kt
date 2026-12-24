@@ -9,6 +9,7 @@ import com.localskydive.agent.ink.InkSse
 import com.localskydive.agent.ink.InkStreamParser
 import com.localskydive.agent.ink.InkStroke
 import com.localskydive.agent.ink.InkStrokeSink
+import com.localskydive.agent.ink.InkStyle
 import com.localskydive.agent.safety.PromptInjectionSanitizer
 import com.localskydive.agent.accessibility.StateSummary
 import com.localskydive.agent.memory.SkillMemoryStore
@@ -116,6 +117,29 @@ sealed class VlmAction {
         val reason: String = ""
     ) : VlmAction()
 
+    // Canvas drawing actions (continuous strokes; verified via pixel diff)
+    data class DrawPath(
+        val points: List<Pair<Float, Float>>,
+        val rawSpec: String = "",
+        val durationMs: Long = 700L,
+        val reason: String = ""
+    ) : VlmAction()
+
+    data class DrawPaths(
+        val paths: List<List<Pair<Float, Float>>>,
+        val rawSpec: String = "",
+        val durationMs: Long = 600L,
+        val reason: String = ""
+    ) : VlmAction()
+
+    data class DrawShape(
+        val shapeName: String,
+        val paths: List<List<Pair<Float, Float>>>,
+        val rawSpec: String = "",
+        val durationMs: Long = 600L,
+        val reason: String = ""
+    ) : VlmAction()
+
     // Freedive Phase 5 — Original ink stroke illustration on floating ink page (Pip Ink) or external canvas
     data class DrawInk(
         val drawing: InkDrawing,
@@ -183,9 +207,7 @@ sealed class VlmAction {
     data class Back(val reason: String) : VlmAction()
     data class Home(val reason: String) : VlmAction()
 
-    // Snapchat unfriend status signal: the model reports that the target friend's profile is
-    // confirmed open on screen. Informational only — the live VLM itself executes every removal
-    // step (⋮ → Manage Friendship → Remove Friend → Remove → Done) with UI-evidence verification.
+    // Optional informational signal when a target profile is confirmed open on screen.
     data class ProfileOpen(val reason: String) : VlmAction()
 
     // v2.0 Super Tools: manual OTP/password handoff, graph memory, external MCP, personal OS tools
@@ -243,17 +265,17 @@ class LocalVlmClient {
             "مسح الصداق", "امسح الصداق", "حذف صداقة", "إزالة صداقة", "ازالة صداقة", "إلغاء صداقة", "الغاء صداقة",
             "حذف الأصدقاء", "حذف الاصدقاء", "إزالة الأصدقاء", "ازالة الاصدقاء", "شيل الأصدقاء", "شيل الاصدقاء",
             "امسح الأصدقاء", "امسح الاصدقاء",
-            "remove friend", "remove friends", "remove a friend", "remove from friends", "unfriend", "delete friend", "delete friends"
+            "remove friend", "remove friends", "remove a friend", "remove from friends", "delete friend", "delete friends"
         )
 
-        // Normalized tokens for combined "remove + friend" detection (e.g. "احذف عدة اصدقاء").
+        // Normalized tokens for combined "remove + friend" detection.
         private val removalVerbTokens = listOf(
             "احذف", "حذف", "شيل", "نشيل", "ازاله", "ازيل", "امسح", "مسح", "الغاء", "الغي",
-            "remove", "delete", "unfriend"
+            "remove", "delete"
         )
         private val friendNounTokens = listOf("صديق", "اصدقاء", "صداقه", "صداق", "friend")
 
-        /** True when the command asks to remove/unfriend someone (a destructive social action). */
+        /** True when the command asks to remove a friend/contact (a destructive social action). */
         fun isRemoveFriendCommand(command: String): Boolean {
             val l = command.lowercase()
             if (removeFriendHints.any { l.contains(it) }) return true
@@ -277,7 +299,7 @@ class LocalVlmClient {
          * new friend request), so the orchestrator refuses to tap them.
          *
          * Covers plain "Add", "+ Add", "Add (Add <name>)" (displayLabel text + contentDescription),
-         * "Follow" / "متابعة", and view ID hints because Snapchat rows are often icon-only.
+         * "Follow" / "متابعة", and view ID hints for icon-only rows.
          */
         fun isAddFriendControlLabel(label: String?, viewId: String? = null): Boolean {
             val vid = viewId?.lowercase()?.trim().orEmpty()
@@ -294,11 +316,7 @@ class LocalVlmClient {
             val liteBaseNoPlus = liteBase.replace("+", " ").replace(Regex("""\s+"""), " ").trim()
 
             // Only REAL add/accept/follow buttons are blocked here. Navigation labels and section
-            // headings are NOT add buttons: "Find friends" is not an Add control, and "Suggested for
-            // you" / "People you may know" / "Added by username" are headings. ("Find friends" is
-            // still blocked during a Snapchat remove-friend task by its own soft guard in
-            // SnapchatUnfriendMacro.findFriendsGuardMessage — with guidance to use the My friends
-            // filter field — because it opens the Add Friends / public-search page, not my list.)
+            // headings are NOT add buttons.
             val phrases = listOf(
                 "add friend", "add friends", "add a friend", "quick add",
                 "add back", "add me", "accept friend", "accept request", "follow back",
@@ -474,6 +492,7 @@ class LocalVlmClient {
         apiKey: String,
         spec: ThinkingPolicy.ThinkingSpec,
         sink: InkStrokeSink,
+        inkStyle: InkStyle,
         buildPayload: (String?, Boolean) -> JSONObject
     ): StreamChatOutcome {
         val started = System.currentTimeMillis()
@@ -514,9 +533,9 @@ class LocalVlmClient {
                     val contentType = resp.header("Content-Type").orEmpty().lowercase()
                     val body = resp.body
                     if (body != null && contentType.contains("event-stream")) {
-                        readInkSseResponse(body.source(), sink, started)
+                        readInkSseResponse(body.source(), sink, inkStyle, started)
                     } else {
-                        parseNonStreamInkResponse(body?.string().orEmpty(), sink, started)
+                        parseNonStreamInkResponse(body?.string().orEmpty(), sink, inkStyle, started)
                     }
                 }
             } catch (e: Exception) {
@@ -545,10 +564,11 @@ class LocalVlmClient {
     private fun readInkSseResponse(
         source: okio.BufferedSource,
         sink: InkStrokeSink,
+        inkStyle: InkStyle,
         started: Long
     ): StreamChatOutcome {
         val content = StringBuilder()
-        val parser = InkStreamParser(sink)
+        val parser = InkStreamParser(sink, inkStyle)
         var finishReason = ""
         var outputTokens = 0
         var doneSeen = false
@@ -592,14 +612,14 @@ class LocalVlmClient {
         )
     }
 
-    private fun parseNonStreamInkResponse(raw: String, sink: InkStrokeSink, started: Long): StreamChatOutcome {
+    private fun parseNonStreamInkResponse(raw: String, sink: InkStrokeSink, inkStyle: InkStyle, started: Long): StreamChatOutcome {
         return try {
             val root = JSONObject(raw)
             val choice = root.getJSONArray("choices").getJSONObject(0)
             val fr = choice.optString("finish_reason", "")
             val content = choice.getJSONObject("message").optString("content", "").trim()
             val usageTokens = root.optJSONObject("usage")?.optInt("completion_tokens", 0) ?: 0
-            val parser = InkStreamParser(sink)
+            val parser = InkStreamParser(sink, inkStyle)
             if (content.length in 1..InkStreamParser.MAX_REPLY_CHARS) parser.feed(content)
             StreamChatOutcome(
                 code = 200,
@@ -904,7 +924,8 @@ class LocalVlmClient {
         drawingGoal: Boolean,
         snapshot: ScreenSnapshot,
         strictJsonMode: Boolean,
-        start: Long
+        start: Long,
+        inkStyle: InkStyle = InkStyle.DEFAULT
     ): VlmResponse {
         val endpoint = ChatGptResponses.endpointFor(baseUrl)
         val bearer = OAuthCredentialHolder.chatGptBearer(apiKey)
@@ -915,7 +936,7 @@ class LocalVlmClient {
             )
         }
         val effort = thinkingSpec.effort?.takeIf { it in ChatGptResponses.ALLOWED_EFFORTS }
-        val inkParser = if (drawingGoal && inkSink != null) InkStreamParser(inkSink) else null
+        val inkParser = if (drawingGoal && inkSink != null) InkStreamParser(inkSink, inkStyle) else null
         val onDelta: ((String) -> Unit)? = inkParser?.let { parser -> { delta: String -> parser.feed(delta) } }
         var body = chatGptTransport.buildBody(
             model = modelName,
@@ -959,7 +980,7 @@ class LocalVlmClient {
             predictedMs = elapsed.toDouble(),
             tokensPerSec = if (elapsed > 0 && reply.outputTokens > 0) reply.outputTokens * 1000.0 / elapsed else 0.0
         )
-        val parsedRaw = parseActionJson(reply.text, snapshot.screenWidth, snapshot.screenHeight, strictJsonMode)
+        val parsedRaw = parseActionJson(reply.text, snapshot.screenWidth, snapshot.screenHeight, strictJsonMode, inkStyle)
         val preview = inkParser?.previewStrokes ?: emptyList()
         val parsed = validateStreamedInk(parsedRaw, preview)
         return VlmResponse(
@@ -990,7 +1011,10 @@ class LocalVlmClient {
         zoomNotice: String = "",
         stepSummaries: List<String> = emptyList(),
         deepReadEnabled: Boolean = true,
-        inkSink: InkStrokeSink? = null
+        inkSink: InkStrokeSink? = null,
+        inkStyle: InkStyle = InkStyle.DEFAULT,
+        canvasStylusRouteEnabled: Boolean = false,
+        stylusReady: Boolean = false
     ): VlmResponse = withContext(Dispatchers.IO) {
         if (NanoPolicy.isNanoTarget(baseUrl, modelName)) {
             return@withContext decideWithGeminiNano(userGoal, snapshot, history, sanitizePromptInjection)
@@ -1049,7 +1073,10 @@ GUI Actions (screenshot has red badges [0],[1],[2]... over clickable icons/butto
 - {"action":"tap","x":500,"y":500,"label":"optional","reason":"..."} (0..1000 coords, ONLY if target has no red badge)
 - {"action":"long_press","index":12,"duration_ms":650,"reason":"..."} (or x,y — context menus/selection)
 - {"action":"drag","from":[200,700],"to":[200,200],"duration_ms":450,"reason":"..."} (sliders, reordering, swipes)
-- {"action":"draw_ink","strokes":[[color,width,x,y,x,y,...],...],"reason":"..."} (draws an ORIGINAL illustration as smooth pen strokes on LocalSkydive's own floating ink page — shown live while streaming: 8 colours 0 ink 1 coral 2 gold 3 green 4 blue 5 purple 6 pink 7 white; width 1..8; integer coords 0..100 (x right, y down); 1..${InkDrawing.MAX_STROKES} strokes, 2..${InkDrawing.MAX_POINTS_PER_STROKE} points per stroke, <=${InkDrawing.MAX_POINTS} points total; Save exports PNG to Pictures/LocalSkydive. Add "target":"canvas" ONLY to draw inside the open drawing app canvas (verifies unobstructed area, asks user approval, re-checks window before every stroke); optional "canvas_rect":[left,top,right,bottom] in 0..1000. Keep "action" first and "strokes" second so the live preview can stream.)
+- {"action":"draw_path","points":[[x,y],[x,y],...],"duration_ms":800,"reason":"..."} (connected pen stroke on an explicit drawing app canvas — 2..200 points in 0..1000 coords)
+- {"action":"draw_paths","paths":[[[x,y],...],[[x,y],...]],"duration_ms":600,"reason":"..."} (multiple strokes in ONE call for an explicit drawing app canvas)
+- {"action":"draw_shape","name":"whale|star|heart","cx":500,"cy":500,"scale":0.2,"duration_ms":600,"reason":"..."} (preset shape on an explicit drawing app canvas)
+- ${DrawingMacro.drawInkActionSpec(inkStyle, localEngine = !isExternal)}
 - {"action":"type","text":"...","clear_first":false,"press_enter":false,"reason":"..."}
 - {"action":"press_key","key":"enter|tab|backspace|delete|ctrl+a|left|right|up|down|back|home|recents|notifications|quick_settings","reason":"..."} (tab ONLY moves focus — never submits!)
 - {"action":"scroll","direction":"down|up|left|right","reason":"..."}
@@ -1163,6 +1190,10 @@ Rules:
         val thinkingSpec = ThinkingPolicy.plan(baseUrl, modelName, isExternal, thinkingLevelId)
         val isGemini = thinkingSpec.provider == ThinkingPolicy.Provider.GEMINI
         val inkDrawingGoal = isInkDrawingGoal(userGoal)
+        val drawingRoute = DrawingMacro.effectiveDrawingRoute(
+            userGoal, canvasSettingEnabled = canvasStylusRouteEnabled, stylusReady = stylusReady
+        )
+        val inkRouteActive = drawingRoute == DrawingRoute.INK_OVERLAY && inkDrawingGoal
 
         // Freedive Phase 6 — ChatGPT Responses (OAuth): POST /responses SSE (store=false)
         if (ChatGptResponses.isResponsesBase(baseUrl)) {
@@ -1175,10 +1206,11 @@ Rules:
                 screenshotBase64 = if (includeImg) screenshotBase64 else null,
                 thinkingSpec = thinkingSpec,
                 inkSink = inkSink,
-                drawingGoal = inkDrawingGoal,
+                drawingGoal = inkRouteActive,
                 snapshot = snapshot,
                 strictJsonMode = strictJsonMode,
-                start = start
+                start = start,
+                inkStyle = inkStyle
             )
         }
 
@@ -1197,12 +1229,12 @@ Rules:
                 putThinkingFields(this, thinkingSpec, effort, includeField)
             }
         }
-        val streamInk = inkDrawingGoal && isExternal && inkSink != null
+        val streamInk = inkRouteActive && isExternal && inkSink != null
 
         try {
             // Freedive Phase 5 — Optional SSE streaming for draw_ink
             if (streamInk) {
-                val streamOut = postChatStreamingWithFallback(endpoint, baseUrl, apiKey, thinkingSpec, inkSink!!, buildPayload)
+                val streamOut = postChatStreamingWithFallback(endpoint, baseUrl, apiKey, thinkingSpec, inkSink!!, inkStyle, buildPayload)
                 if (streamOut.code in 200..299 && streamOut.streamError.isBlank()) {
                     val elapsed = streamOut.elapsedMs
                     val timing = VlmTimings(
@@ -1214,7 +1246,7 @@ Rules:
                         } else 0.0
                     )
                     val parsed = validateStreamedInk(
-                        parseActionJson(streamOut.content, snapshot.screenWidth, snapshot.screenHeight, strictJsonMode),
+                        parseActionJson(streamOut.content, snapshot.screenWidth, snapshot.screenHeight, strictJsonMode, inkStyle),
                         streamOut.previewStrokes
                     )
                     return@withContext VlmResponse(
@@ -1259,7 +1291,7 @@ Rules:
                 // 1) Check if DSML tool call was emitted inside reasoning_content
                 val dsmlFromReasoning = convertDsmlToJsonIfNeeded(reasoning)
                 if (dsmlFromReasoning != null) {
-                    val parsed = parseActionJson(dsmlFromReasoning, snapshot.screenWidth, snapshot.screenHeight)
+                    val parsed = parseActionJson(dsmlFromReasoning, snapshot.screenWidth, snapshot.screenHeight, strictJsonMode = false, inkStyle = inkStyle)
                     return@withContext VlmResponse(parsed, timings, reasoning, notice, wasTruncated = truncated)
                 }
                 // 2) Check if a complete action JSON object was emitted inside reasoning_content
@@ -1269,7 +1301,8 @@ Rules:
                         reasoningActionJson,
                         snapshot.screenWidth,
                         snapshot.screenHeight,
-                        strictJsonMode
+                        strictJsonMode,
+                        inkStyle
                     )
                     return@withContext VlmResponse(parsed, timings, reasoning, notice, wasTruncated = truncated)
                 }
@@ -1281,7 +1314,7 @@ Rules:
                     wasTruncated = truncated
                 )
             }
-            val parsed = parseActionJson(mainContent, snapshot.screenWidth, snapshot.screenHeight, strictJsonMode)
+            val parsed = parseActionJson(mainContent, snapshot.screenWidth, snapshot.screenHeight, strictJsonMode, inkStyle)
             VlmResponse(parsed, timings, mainContent, notice, wasTruncated = truncated)
         } catch (e: Exception) {
             val elapsed = System.currentTimeMillis() - start
@@ -1589,7 +1622,8 @@ Never output coordinates or element indexes. Never claim an action was done. Nev
         raw: String,
         screenW: Int,
         screenH: Int,
-        strictJsonMode: Boolean = false
+        strictJsonMode: Boolean = false,
+        inkStyle: InkStyle = InkStyle.DEFAULT
     ): VlmAction {
         // Reject hallucinated/roleplayed multi-turn tool transcripts (e.g. "**Tool:** ... **Result:** ...")
         if (raw.contains("**Tool:**", ignoreCase = true) ||
@@ -1835,7 +1869,7 @@ Never output coordinates or element indexes. Never claim an action was done. Nev
                     if (box != null) {
                         VlmAction.ZoomInspect(box[0], box[1], box[2], box[3], reason)
                     } else {
-                        VlmAction.Error("منطقة غير صالحة في zoom_inspect (استخدم region أو left/top/right/bottom)")
+                        VlmAction.Error("Invalid region in zoom_inspect — accepted formats: region:\"top\" · region:[x1,y1,x2,y2] · box/rect/bounds · x/y/w/h · left/top/right/bottom (example: {\"region\":[50,250,950,750]})")
                     }
                 }
                 "annotate", "highlight", "draw_box" -> {
@@ -1857,6 +1891,58 @@ Never output coordinates or element indexes. Never claim an action was done. Nev
                     if (txt.isNotBlank()) VlmAction.Announce(txt, dur, reason)
                     else VlmAction.Error("نص فارغ في announce")
                 }
+                "draw_path", "stroke", "draw_stroke" -> {
+                    val rawPts = parsePointList(obj, "points") ?: parsePointList(obj, "path") ?: emptyList()
+                    val dur = obj.optLong("duration_ms", obj.optLong("duration", DrawingPresets.DEFAULT_DURATION_MS))
+                        .coerceIn(DrawingPresets.MIN_DURATION_MS, DrawingPresets.MAX_DURATION_MS)
+                    if (rawPts.size < DrawingPresets.MIN_PATH_POINTS) {
+                        VlmAction.Error("draw_path requires at least ${DrawingPresets.MIN_PATH_POINTS} points in points ([[x,y],...])")
+                    } else {
+                        val capped = rawPts.take(DrawingPresets.MAX_PATH_POINTS)
+                        val px = capped.map { (rx, ry) -> mapCoordsToPixels(rx, ry, screenW, screenH) }
+                        VlmAction.DrawPath(px, "${capped.size}pts", dur, reason)
+                    }
+                }
+                "draw_paths", "draw_strokes", "draw_lines" -> {
+                    val arr = obj.optJSONArray("paths")
+                    val dur = obj.optLong("duration_ms", obj.optLong("duration", 600L))
+                        .coerceIn(DrawingPresets.MIN_DURATION_MS, DrawingPresets.MAX_DURATION_MS)
+                    val parsed = ArrayList<List<Pair<Float, Float>>>()
+                    if (arr != null) {
+                        for (i in 0 until minOf(arr.length(), DrawingPresets.MAX_PATHS)) {
+                            val p = parsePointArray(arr.optJSONArray(i))
+                            if (p.size >= DrawingPresets.MIN_PATH_POINTS) parsed.add(p.take(DrawingPresets.MAX_PATH_POINTS))
+                        }
+                    }
+                    if (parsed.isEmpty()) {
+                        VlmAction.Error("draw_paths requires paths: [[[x,y],...],...] with at least 1 valid path")
+                    } else {
+                        val pxPaths = parsed.map { path -> path.map { (rx, ry) -> mapCoordsToPixels(rx, ry, screenW, screenH) } }
+                        VlmAction.DrawPaths(pxPaths, "${pxPaths.size}paths", dur, reason)
+                    }
+                }
+                "draw_shape", "shape", "draw_preset" -> {
+                    val nameRaw = obj.optString("name", obj.optString("shape", obj.optString("preset", ""))).trim()
+                    val cx = parseFlexFloat(obj, "cx", parseFlexFloat(obj, "x", 500f)).coerceIn(0f, 1000f)
+                    val cy = parseFlexFloat(obj, "cy", parseFlexFloat(obj, "y", 500f)).coerceIn(0f, 1000f)
+                    val scaleRaw = parseFlexFloat(obj, "scale", DrawingPresets.DEFAULT_SCALE)
+                    val scale = DrawingPresets.clampScale(if (scaleRaw > 1f) scaleRaw / 1000f else scaleRaw)
+                    val dur = obj.optLong("duration_ms", obj.optLong("duration", DrawingPresets.DEFAULT_DURATION_MS))
+                        .coerceIn(DrawingPresets.MIN_DURATION_MS, DrawingPresets.MAX_DURATION_MS)
+                    val paths1000 = DrawingPresets.pathsFor(nameRaw, cx, cy, scale)
+                    if (paths1000 == null) {
+                        VlmAction.Error("Unknown shape in draw_shape: \"$nameRaw\" — use whale, star, or heart")
+                    } else {
+                        val pxPaths = paths1000.map { path -> path.map { (x, y) -> mapCoordsToPixels(x, y, screenW, screenH) } }
+                        VlmAction.DrawShape(
+                            shapeName = DrawingPresets.normalizeShapeName(nameRaw),
+                            paths = pxPaths,
+                            rawSpec = "${DrawingPresets.normalizeShapeName(nameRaw)}@(${cx.toInt()},${cy.toInt()})x$scale",
+                            durationMs = dur,
+                            reason = reason
+                        )
+                    }
+                }
                 "draw_ink", "ink", "draw_illustration" -> {
                     val arr = obj.optJSONArray("strokes") ?: obj.optJSONArray("drawing")
                     val rows = ArrayList<List<Int>>()
@@ -1871,10 +1957,19 @@ Never output coordinates or element indexes. Never claim an action was done. Nev
                             val row = ArrayList<Int>(rowArr.length())
                             for (j in 0 until rowArr.length()) {
                                 val v = rowArr.opt(j)
-                                val n = when (v) {
-                                    is Number -> v.toInt()
-                                    is String -> v.trim().toIntOrNull()
-                                    else -> null
+                                val n: Int? = if (inkStyle.decimals && j >= 2) {
+                                    val d = when (v) {
+                                        is Number -> v.toDouble()
+                                        is String -> v.trim().toDoubleOrNull()
+                                        else -> null
+                                    }
+                                    if (d == null) null else inkStyle.coordFromNumber(d)
+                                } else {
+                                    when (v) {
+                                        is Number -> v.toInt()
+                                        is String -> v.trim().toIntOrNull()
+                                        else -> null
+                                    }
                                 }
                                 if (n == null) {
                                     bad = true
@@ -1886,13 +1981,9 @@ Never output coordinates or element indexes. Never claim an action was done. Nev
                             rows.add(row)
                         }
                     }
-                    val drawing = if (!bad) InkDrawing.from(rows) else null
+                    val drawing = if (!bad) InkDrawing.from(rows, inkStyle) else null
                     if (drawing == null) {
-                        VlmAction.Error(
-                            "draw_ink requires strokes: [[color,width,x,y,x,y,...],...] — colors 0..${InkDrawing.MAX_COLOR_INDEX}, " +
-                                "width ${InkDrawing.MIN_WIDTH}..${InkDrawing.MAX_WIDTH}, coords ${InkDrawing.MIN_COORD}..${InkDrawing.MAX_COORD} " +
-                                "(1..${InkDrawing.MAX_STROKES} strokes, 2..${InkDrawing.MAX_POINTS_PER_STROKE} pts/stroke, <=${InkDrawing.MAX_POINTS} total)."
-                        )
+                        VlmAction.Error(DrawingMacro.drawInkLimitError(inkStyle))
                     } else {
                         val target = obj.optString("target", "").trim().lowercase()
                         val canvas = obj.optBoolean("canvas", false) || target == "canvas"
@@ -2068,8 +2159,54 @@ Never output coordinates or element indexes. Never claim an action was done. Nev
         return if (x >= 0f && y >= 0f) (x to y) else null
     }
 
+    private fun parsePointArray(arr: JSONArray?): List<Pair<Float, Float>> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        val out = ArrayList<Pair<Float, Float>>(arr.length())
+        val first = arr.opt(0)
+        if (first is Number && arr.length() >= 2) {
+            var i = 0
+            while (i + 1 < arr.length()) {
+                val x = arr.optDouble(i, -1.0).toFloat()
+                val y = arr.optDouble(i + 1, -1.0).toFloat()
+                if (x.isFinite() && y.isFinite() && x >= 0f && y >= 0f) out.add(x to y)
+                i += 2
+            }
+            return out
+        }
+        for (i in 0 until arr.length()) {
+            when (val el = arr.opt(i)) {
+                is JSONArray -> if (el.length() >= 2) {
+                    val x = el.optDouble(0, -1.0).toFloat()
+                    val y = el.optDouble(1, -1.0).toFloat()
+                    if (x.isFinite() && y.isFinite() && x >= 0f && y >= 0f) out.add(x to y)
+                }
+                is JSONObject -> {
+                    val x = parseFlexFloat(el, "x", -1f)
+                    val y = parseFlexFloat(el, "y", -1f)
+                    if (x >= 0f && y >= 0f) out.add(x to y)
+                }
+                is String -> {
+                    val parts = el.split(",", " ").map { it.trim() }.filter { it.isNotBlank() }
+                    if (parts.size >= 2) {
+                        val x = parts[0].toFloatOrNull()
+                        val y = parts[1].toFloatOrNull()
+                        if (x != null && y != null && x >= 0f && y >= 0f) out.add(x to y)
+                    }
+                }
+                else -> {}
+            }
+        }
+        return out
+    }
+
+    private fun parsePointList(obj: JSONObject, key: String): List<Pair<Float, Float>>? {
+        val arr = obj.optJSONArray(key) ?: return null
+        return parsePointArray(arr)
+    }
+
     private fun parseRegionBox(obj: JSONObject): FloatArray? {
-        val regionName = obj.optString("region", "").trim().lowercase()
+        val regionRaw = obj.opt("region")
+        val regionName = (regionRaw as? String)?.trim()?.lowercase() ?: ""
         val named = when (regionName) {
             "top", "top_bar", "header" -> floatArrayOf(0f, 0f, 1f, 0.30f)
             "bottom", "bottom_bar", "footer" -> floatArrayOf(0f, 0.70f, 1f, 1f)
@@ -2082,10 +2219,31 @@ Never output coordinates or element indexes. Never claim an action was done. Nev
         }
         if (named != null) return named
 
+        parseRegionQuad(regionRaw)?.let { return normalizeRegionBox(it[0], it[1], it[2], it[3]) }
+        for (key in arrayOf("box", "rect", "bounds")) {
+            parseRegionQuad(obj.opt(key))?.let { return normalizeRegionBox(it[0], it[1], it[2], it[3]) }
+        }
+
         val l = parseFlexFloat(obj, "left", -1f)
         val t = parseFlexFloat(obj, "top", -1f)
         val r = parseFlexFloat(obj, "right", -1f)
         val b = parseFlexFloat(obj, "bottom", -1f)
+        if (l >= 0f && t >= 0f && r >= 0f && b >= 0f) {
+            return normalizeRegionBox(l, t, r, b)
+        }
+
+        val x = parseFlexFloat(obj, "x", -1f)
+        val y = parseFlexFloat(obj, "y", -1f)
+        val w = parseFlexFloat(obj, "width", parseFlexFloat(obj, "w", -1f))
+        val h = parseFlexFloat(obj, "height", parseFlexFloat(obj, "h", -1f))
+        if (x >= 0f && y >= 0f && w > 0f && h > 0f) {
+            return normalizeRegionBox(x, y, x + w, y + h)
+        }
+        return null
+    }
+
+    private fun normalizeRegionBox(l: Float, t: Float, r: Float, b: Float): FloatArray? {
+        if (!(l.isFinite() && t.isFinite() && r.isFinite() && b.isFinite())) return null
         if (l < 0f || t < 0f || r < 0f || b < 0f) return null
         val scale = if (l > 1f || t > 1f || r > 1f || b > 1f) 1000f else 1f
         val nl = (l / scale).coerceIn(0f, 0.95f)
@@ -2093,5 +2251,56 @@ Never output coordinates or element indexes. Never claim an action was done. Nev
         val nr = (r / scale).coerceIn(nl + 0.05f, 1f)
         val nb = (b / scale).coerceIn(nt + 0.05f, 1f)
         return floatArrayOf(nl, nt, nr, nb)
+    }
+
+    private fun parseRegionQuad(raw: Any?): FloatArray? {
+        val quad: FloatArray = when (raw) {
+            is JSONArray -> {
+                if (raw.length() < 4) return null
+                val out = FloatArray(4)
+                for (i in 0 until 4) {
+                    out[i] = parseFlexFloatValue(raw.opt(i)) ?: return null
+                }
+                out
+            }
+            is String -> {
+                val parts = raw.trim().trim('(', ')', '[', ']')
+                    .split(',', ';', '|', ' ', '\t', '\n')
+                    .flatMap { it.split("..") }
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                if (parts.size < 4) return null
+                val out = FloatArray(4)
+                for (i in 0 until 4) {
+                    out[i] = parts[i].toFloatOrNull() ?: return null
+                }
+                out
+            }
+            is JSONObject -> {
+                val l = parseFlexFloat(raw, "left", -1f)
+                val t = parseFlexFloat(raw, "top", -1f)
+                val r = parseFlexFloat(raw, "right", -1f)
+                val b = parseFlexFloat(raw, "bottom", -1f)
+                if (l >= 0f && t >= 0f && r >= 0f && b >= 0f) {
+                    floatArrayOf(l, t, r, b)
+                } else {
+                    val x = parseFlexFloat(raw, "x", -1f)
+                    val y = parseFlexFloat(raw, "y", -1f)
+                    val w = parseFlexFloat(raw, "width", parseFlexFloat(raw, "w", -1f))
+                    val h = parseFlexFloat(raw, "height", parseFlexFloat(raw, "h", -1f))
+                    if (x >= 0f && y >= 0f && w > 0f && h > 0f) floatArrayOf(x, y, x + w, y + h)
+                    else return null
+                }
+            }
+            else -> return null
+        }
+        if (quad.any { !it.isFinite() || it < 0f }) return null
+        return quad
+    }
+
+    private fun parseFlexFloatValue(raw: Any?): Float? = when (raw) {
+        is Number -> raw.toFloat()
+        is String -> raw.trim().toFloatOrNull()
+        else -> null
     }
 }

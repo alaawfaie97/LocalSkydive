@@ -121,6 +121,13 @@
             android:foregroundServiceType="mediaProjection|microphone"
             android:stopWithTask="true" />
 
+        <!-- Ground-truth run screen recording (MP4) via MediaProjection after explicit consent -->
+        <service
+            android:name=".engine.RunVideoService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection"
+            android:stopWithTask="true" />
+
         <service
             android:name=".mcp.McpServerService"
             android:exported="false"
@@ -196,5 +203,16 @@
                 android:name="android.appwidget.provider"
                 android:resource="@xml/skydive_widget_info" />
         </receiver>
+
+        <!-- Share RunTrace ZIP exports via FileProvider from cacheDir/exports -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 </manifest>

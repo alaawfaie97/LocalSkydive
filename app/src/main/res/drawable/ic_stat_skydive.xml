@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- أيقونة الإشعارات الأحادية (أبيض على شفاف) — شعار المظلة LocalSkydive مبسّط بدقة 24dp -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+
+    <!-- المظلة (Canopy) -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12,3.2 C7.8,3.2 4.4,5.8 4,9.2 C5.3,8.4 6.7,8.4 8,9.2 C9.3,8.4 10.7,8.4 12,9.2 C13.3,8.4 14.7,8.4 16,9.2 C17.3,8.4 18.7,8.4 20,9.2 C19.6,5.8 16.2,3.2 12,3.2 Z" />
+
+    <!-- خيوط التعليق المتجهة إلى نواة الذكاء -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M5.2,8.9 L11.1,14.7 M18.8,8.9 L12.9,14.7"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeWidth="1.3" />
+
+    <!-- معيّن الذكاء (AI core) -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12,14.7 L13.8,16.7 L12,18.7 L10.2,16.7 Z" />
+</vector>

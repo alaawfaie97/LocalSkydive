@@ -1,5 +1,7 @@
 package com.localskydive.agent.auth
 
+import com.localskydive.agent.R
+
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -290,7 +292,7 @@ class OAuthLoopbackService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("LocalSkydive — Browser Sign-In")
             .setContentText("Finish signing in in your browser, then return to the app (tap Cancel to abort).")
-            .setSmallIcon(android.R.drawable.ic_lock_lock)
+            .setSmallIcon(R.drawable.ic_stat_skydive)
             .setOngoing(true)
             .build()
     }

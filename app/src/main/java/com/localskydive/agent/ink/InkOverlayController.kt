@@ -37,7 +37,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
-import java.io.IOException
 import java.io.OutputStream
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
@@ -96,10 +95,20 @@ fun InkDrawing.writePng(output: OutputStream): Boolean {
 }
 
 /**
- * يحفظ الرسم PNG في `Pictures/LocalSkydive/` عبر MediaStore (بلا أذونات تخزين على API 29+).
- * يُستدعى خارج الخيط الرئيسي. يعيد اسم الملف عند النجاح أو null عند الفشل (مع تنظيف العنصر المعلّق).
+ * v2.1.3 — نتيجة حفظ PNG عبر MediaStore: لا ابتلاع أخطاء — كل فشل يحمل سببه النصي (يُعرض في الـToast
+ * وسطر الحالة ويُسجَّل في لوج الوكيل عبر callback).
  */
-fun saveInkPng(context: Context, drawing: InkDrawing): String? {
+sealed class InkSaveResult {
+    data class Saved(val fileName: String) : InkSaveResult()
+    data class Failed(val reason: String) : InkSaveResult()
+}
+
+/**
+ * يحفظ الرسم PNG في `Pictures/LocalSkydive/` عبر MediaStore (بلا أذونات تخزين على API 29+ — Android 14
+ * scoped storage: insert خاص بالتطبيق + IS_PENDING=1 ثم كتابة ثم IS_PENDING=0). يُستدعى خارج الخيط الرئيسي.
+ * أي فشل (insert/فتح المجرى/ترميز PNG/نشر العنصر/استثناء) يعيد [InkSaveResult.Failed] بسببه ويُنظّف العنصر المعلّق.
+ */
+fun saveInkPng(context: Context, drawing: InkDrawing): InkSaveResult {
     val resolver = context.applicationContext.contentResolver
     val images = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
     val fileName = inkDrawingFileName(LocalDateTime.now())
@@ -112,22 +121,25 @@ fun saveInkPng(context: Context, drawing: InkDrawing): String? {
     var pending: Uri? = null
     var published = false
     try {
-        val item = resolver.insert(images, details) ?: return null
+        val item = resolver.insert(images, details)
+            ?: return InkSaveResult.Failed("MediaStore insert أعاد null (التخزين غير متاح؟)")
         pending = item
-        if (resolver.openOutputStream(item, "w")?.use { drawing.writePng(it) } != true) return null
+        val stream = resolver.openOutputStream(item, "w")
+            ?: return InkSaveResult.Failed("openOutputStream أعاد null (تعذّر فتح مجرى الكتابة)")
+        val encoded = stream.use { drawing.writePng(it) }
+        if (!encoded) return InkSaveResult.Failed("فشل ترميز PNG (Bitmap.compress أعاد false)")
         details.clear()
         details.put(MediaStore.Images.Media.IS_PENDING, 0)
         published = resolver.update(item, details, null, null) == 1
-        return if (published) fileName else null
-    } catch (_: IOException) {
-        return null
-    } catch (_: RuntimeException) {
-        return null
+        return if (published) InkSaveResult.Saved(fileName)
+        else InkSaveResult.Failed("تعذّر إتمام نشر الصورة في MediaStore (update != 1)")
+    } catch (t: Exception) {
+        return InkSaveResult.Failed("${t.javaClass.simpleName}: ${t.message ?: "بلا تفاصيل"}")
     } finally {
         if (pending != null && !published) {
             try {
                 resolver.delete(pending, null, null)
-            } catch (_: RuntimeException) {
+            } catch (_: Exception) {
                 // MediaStore will expire the unpublished item if storage went away.
             }
         }
@@ -141,7 +153,7 @@ object InkOverlayController : InkStrokeSink {
 
     private const val MAX_PAGE_WIDTH_DP = 420
     private const val MIN_PAGE_WIDTH_DP = 150
-    private const val PAGE_EXTRA_HEIGHT_DP = 104
+    private const val PAGE_EXTRA_HEIGHT_DP = 122
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -149,6 +161,19 @@ object InkOverlayController : InkStrokeSink {
     // Accessed on main thread only.
     private var session: InkSession? = null
     private var approval: ApprovalSession? = null
+
+    /**
+     * v2.1.3 — سبب آخر فشل في [show] (لا ابتلاع أخطاء): يُعرض في إجابة الوكيل وسطر اللوج
+     * بدل رسالة عامة «تعذّر عرض صفحة الرسم». يُملأ من resolveWindow/createSession/addView.
+     */
+    @Volatile
+    var lastShowError: String = ""
+        private set
+
+    /** سبب آخر فشل حفظ PNG (يُعرض في سطر الحالة + Toast). */
+    @Volatile
+    var lastSaveError: String = ""
+        private set
 
     fun isShowing(): Boolean = session != null || approval != null
 
@@ -180,14 +205,20 @@ object InkOverlayController : InkStrokeSink {
 
     /**
      * يعرض [drawing] على صفحة الرسم العائمة (أو يُكمل صفحة المعاينة من البث إن طابقت الرسم النهائي).
-     * يعيد false إذا تعذّر إنشاء النافذة (لا خدمة إمكانية وصول ولا إذن Overlay).
+     * يعيد false إذا تعذّر إنشاء النافذة (لا خدمة إمكانية وصول ولا إذن Overlay) — والسبب في [lastShowError].
+     * [onLog] callback اختياري لسطر لوج الوكيل (نجاح/فشل الحفظ) حتى لا يُبتلع أي خطأ بصمت.
      */
-    fun show(context: Context, drawing: InkDrawing, onFinished: (() -> Unit)? = null): Boolean {
+    fun show(
+        context: Context,
+        drawing: InkDrawing,
+        onFinished: (() -> Unit)? = null,
+        onLog: ((String) -> Unit)? = null
+    ): Boolean {
         val appCtx = context.applicationContext
         return if (Looper.myLooper() === Looper.getMainLooper()) {
-            showOnMain(appCtx, drawing, onFinished)
+            showOnMain(appCtx, drawing, onFinished, onLog)
         } else {
-            mainHandler.post { showOnMain(appCtx, drawing, onFinished) }
+            mainHandler.post { showOnMain(appCtx, drawing, onFinished, onLog) }
             true
         }
     }
@@ -198,7 +229,13 @@ object InkOverlayController : InkStrokeSink {
         else mainHandler.post { clearOnMain() }
     }
 
-    private fun showOnMain(appCtx: Context, drawing: InkDrawing, onFinished: (() -> Unit)?): Boolean {
+    private fun showOnMain(
+        appCtx: Context,
+        drawing: InkDrawing,
+        onFinished: (() -> Unit)?,
+        onLog: ((String) -> Unit)?
+    ): Boolean {
+        lastShowError = ""
         val active = session
         if (active != null) {
             if (active.streaming) {
@@ -207,14 +244,23 @@ object InkOverlayController : InkStrokeSink {
                     active.drawing = drawing
                     active.streaming = false
                     active.onFinished = onFinished
+                    active.log = onLog ?: active.log
                     refreshHint(active)
                     return true
                 }
             }
             clearSession(active)
         }
-        val target = resolveWindow(appCtx) ?: return false
-        val fresh = createSession(target, drawing, streaming = false) ?: return false
+        val target = resolveWindow(appCtx)
+        if (target == null) {
+            if (lastShowError.isBlank()) lastShowError = "لا نافذة متاحة لصفحة الرسم (خدمة إمكانية الوصول غير متصلة ولا إذن Overlay)"
+            return false
+        }
+        val fresh = createSession(target, drawing, streaming = false, onLog = onLog)
+        if (fresh == null) {
+            if (lastShowError.isBlank()) lastShowError = "تعذّر إنشاء نافذة صفحة الرسم"
+            return false
+        }
         fresh.drawing = drawing
         fresh.onFinished = onFinished
         session = fresh
@@ -252,10 +298,12 @@ object InkOverlayController : InkStrokeSink {
     private fun refreshHint(s: InkSession) {
         val count = s.drawing?.strokeCount ?: s.view.lines.size
         s.hint.text = when {
-            s.saved -> "✅ Saved to Pictures/$INK_PICTURES_SUBDIR/${s.savedName}"
-            s.finished -> "✅ Drawing complete ($count strokes) — tap Save for PNG in Pictures/$INK_PICTURES_SUBDIR"
-            s.streaming -> "🎨 Drawing… ${s.view.lines.size} strokes"
-            else -> "🎨 LocalSkydive Ink — tap Save for PNG in Pictures/$INK_PICTURES_SUBDIR"
+            s.saved -> "✅ حُفظت الصورة في Pictures/$INK_PICTURES_SUBDIR/${s.savedName}"
+            s.saving -> "⏳ جاري حفظ PNG في Pictures/$INK_PICTURES_SUBDIR…"
+            s.saveError.isNotBlank() -> "⚠️ تعذّر الحفظ: ${s.saveError} — اضغط «💾 حفظ» للمحاولة مرة أخرى"
+            s.finished -> "✅ اكتمل الرسم ($count ضربة) — اضغط «حفظ» لحفظ PNG في Pictures/$INK_PICTURES_SUBDIR"
+            s.streaming -> "🎨 يرسم الآن… ${s.view.lines.size} ضربة"
+            else -> "🎨 صفحة رسم LocalSkydive — «حفظ» يحفظ PNG في Pictures/$INK_PICTURES_SUBDIR"
         }
         val saveReady = s.finished && !s.saved && !s.saving
         s.saveButton.isEnabled = saveReady
@@ -264,35 +312,55 @@ object InkOverlayController : InkStrokeSink {
 
     private fun onSaveClicked(s: InkSession) {
         if (s.closed || s.saved || s.saving || !s.finished) return
-        val drawing = s.drawing ?: return
+        val drawing = s.drawing
+        if (drawing == null) {
+            s.saveError = "لا يوجد رسم محفوظ في الصفحة"
+            lastSaveError = s.saveError
+            s.log?.invoke("❌ [draw_ink] تعذّر الحفظ: ${s.saveError}")
+            refreshHint(s)
+            return
+        }
         s.saving = true
+        s.saveError = ""
         s.saveButton.isEnabled = false
         s.saveButton.alpha = 0.45f
-        s.saveButton.text = "⏳ Saving…"
+        s.saveButton.text = "⏳ جاري الحفظ…"
+        refreshHint(s)
         val ctx = s.appCtx
         ioScope.launch {
-            val name = saveInkPng(ctx, drawing)
+            val result = saveInkPng(ctx, drawing)
             mainHandler.post {
                 if (s.closed) return@post
                 s.saving = false
-                s.saveButton.text = "💾 Save"
-                if (name != null) {
-                    s.saved = true
-                    s.savedName = name
-                    try {
-                        Toast.makeText(
-                            ctx, "✅ Saved to Pictures/$INK_PICTURES_SUBDIR/$name", Toast.LENGTH_LONG
-                        ).show()
-                    } catch (_: Throwable) {
+                s.saveButton.text = "💾 حفظ"
+                when (result) {
+                    is InkSaveResult.Saved -> {
+                        s.saved = true
+                        s.savedName = result.fileName
+                        s.saveError = ""
+                        lastSaveError = ""
+                        val msg = "✅ حُفظت الصورة في Pictures/$INK_PICTURES_SUBDIR/${result.fileName}"
+                        s.log?.invoke("💾 [draw_ink] $msg")
+                        toast(ctx, msg)
                     }
-                } else {
-                    try {
-                        Toast.makeText(ctx, "⚠️ Could not save image — check storage and retry", Toast.LENGTH_LONG).show()
-                    } catch (_: Throwable) {
+                    is InkSaveResult.Failed -> {
+                        s.saveError = result.reason
+                        lastSaveError = result.reason
+                        val msg = "⚠️ تعذّر حفظ الصورة: ${result.reason}"
+                        s.log?.invoke("❌ [draw_ink] $msg")
+                        toast(ctx, msg.take(200))
                     }
                 }
                 refreshHint(s)
             }
+        }
+    }
+
+    private fun toast(ctx: Context, text: String) {
+        try {
+            Toast.makeText(ctx, text, Toast.LENGTH_LONG).show()
+        } catch (_: Throwable) {
+            // اللوج/سطر الحالة يحملان النص بالفعل — فشل Toast وحده لا يخفي السبب.
         }
     }
 
@@ -302,18 +370,35 @@ object InkOverlayController : InkStrokeSink {
         return try {
             val svc: SkydiveAccessibilityService? = SkydiveAccessibilityService.instance
             if (svc != null) {
-                val wm = svc.getSystemService(WindowManager::class.java) ?: return null
+                val wm = svc.getSystemService(WindowManager::class.java)
+                if (wm == null) {
+                    lastShowError = "WindowManager غير متاح من خدمة إمكانية الوصول"
+                    return null
+                }
                 return WindowTarget(svc, wm, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY)
             }
-            if (!Settings.canDrawOverlays(appCtx)) return null
-            val wm = appCtx.getSystemService(WindowManager::class.java) ?: return null
+            if (!Settings.canDrawOverlays(appCtx)) {
+                lastShowError = "خدمة إمكانية الوصول غير متصلة ولا إذن «الظهور فوق التطبيقات» (Settings.canDrawOverlays=false)"
+                return null
+            }
+            val wm = appCtx.getSystemService(WindowManager::class.java)
+            if (wm == null) {
+                lastShowError = "WindowManager غير متاح من سياق التطبيق"
+                return null
+            }
             WindowTarget(appCtx, wm, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY)
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            lastShowError = "resolveWindow: ${t.javaClass.simpleName}: ${t.message ?: "بلا تفاصيل"}"
             null
         }
     }
 
-    private fun createSession(target: WindowTarget, drawing: InkDrawing?, streaming: Boolean): InkSession? {
+    private fun createSession(
+        target: WindowTarget,
+        drawing: InkDrawing?,
+        streaming: Boolean,
+        onLog: ((String) -> Unit)? = null
+    ): InkSession? {
         val winCtx = target.context
         val wm = target.wm
         val appCtx = winCtx.applicationContext ?: winCtx
@@ -345,10 +430,17 @@ object InkOverlayController : InkStrokeSink {
             safe.height - 2 * pad - extraH,
             dp(winCtx, MAX_PAGE_WIDTH_DP)
         )
-        if (side < dp(winCtx, MIN_PAGE_WIDTH_DP)) return null
+        if (side < dp(winCtx, MIN_PAGE_WIDTH_DP)) {
+            lastShowError = "الشاشة أصغر من الحد الأدنى لصفحة الرسم (side=${side}px < ${dp(winCtx, MIN_PAGE_WIDTH_DP)}px)"
+            return null
+        }
         val cardW = side + 2 * pad
         val cardH = side + 2 * pad + extraH
-        val box = inkPlacement(safe, cardW, cardH, null, emptyList(), 0) ?: return null
+        val box = inkPlacement(safe, cardW, cardH, null, emptyList(), 0)
+        if (box == null) {
+            lastShowError = "تعذّر إيجاد موضع لصفحة الرسم (${cardW}×${cardH}px) داخل المنطقة الآمنة"
+            return null
+        }
 
         val colorCard = ContextCompat.getColor(winCtx, R.color.bg_card)
         val colorInput = ContextCompat.getColor(winCtx, R.color.bg_input)
@@ -365,7 +457,7 @@ object InkOverlayController : InkStrokeSink {
 
         val container = LinearLayout(winCtx).apply {
             orientation = LinearLayout.VERTICAL
-            layoutDirection = View.LAYOUT_DIRECTION_LTR
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
             gravity = Gravity.CENTER_HORIZONTAL
             setPadding(pad, pad, pad, pad)
             background = GradientDrawable().apply {
@@ -382,22 +474,22 @@ object InkOverlayController : InkStrokeSink {
             textSize = 12f
             setTextColor(colorSecondary)
             typeface = Typeface.DEFAULT
-            maxLines = 2
+            maxLines = 3
             ellipsize = TextUtils.TruncateAt.END
             gravity = Gravity.CENTER
             includeFontPadding = false
-            layoutDirection = View.LAYOUT_DIRECTION_LTR
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
             setPadding(dp(winCtx, 2), dp(winCtx, 6), dp(winCtx, 2), 0)
         }
         container.addView(hint)
 
         val row = LinearLayout(winCtx).apply {
             orientation = LinearLayout.HORIZONTAL
-            layoutDirection = View.LAYOUT_DIRECTION_LTR
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val saveButton = actionButton(winCtx, "💾 Save", colorGreen, colorDark)
-        val closeButton = actionButton(winCtx, "✕ Close", colorInput, colorPrimary)
+        val saveButton = actionButton(winCtx, "💾 حفظ", colorGreen, colorDark)
+        val closeButton = actionButton(winCtx, "✕ إغلاق", colorInput, colorPrimary)
         row.addView(
             saveButton,
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -435,11 +527,13 @@ object InkOverlayController : InkStrokeSink {
         }
         try {
             wm.addView(container, params)
-        } catch (_: Throwable) {
+        } catch (t: Exception) {
+            lastShowError = "WindowManager.addView فشل (${if (target.type == WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY) "TYPE_ACCESSIBILITY_OVERLAY" else "TYPE_APPLICATION_OVERLAY"}): ${t.javaClass.simpleName}: ${t.message ?: "بلا تفاصيل"}"
             return null
         }
         val s = InkSession(appCtx, wm, container, inkView, hint, saveButton, closeButton)
         s.streaming = streaming
+        s.log = onLog
         inkView.detached = { if (session === s) session = null }
         saveButton.setOnClickListener { onSaveClicked(s) }
         closeButton.setOnClickListener { clearSession(s) }
@@ -456,7 +550,7 @@ object InkOverlayController : InkStrokeSink {
         setPadding(dp(ctx, 6), dp(ctx, 10), dp(ctx, 6), dp(ctx, 10))
         isClickable = true
         isFocusable = true
-        layoutDirection = View.LAYOUT_DIRECTION_LTR
+        layoutDirection = View.LAYOUT_DIRECTION_RTL
         background = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             setColor(bg)
@@ -650,6 +744,8 @@ object InkOverlayController : InkStrokeSink {
         var saving: Boolean = false
         var saved: Boolean = false
         var savedName: String = ""
+        var saveError: String = ""
+        var log: ((String) -> Unit)? = null
         var closed: Boolean = false
         var onFinished: (() -> Unit)? = null
     }
@@ -756,7 +852,7 @@ object InkOverlayController : InkStrokeSink {
             val colorDark = ContextCompat.getColor(ctx, R.color.bg_primary)
             val card = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
-                layoutDirection = View.LAYOUT_DIRECTION_LTR
+                layoutDirection = View.LAYOUT_DIRECTION_RTL
                 gravity = Gravity.CENTER_HORIZONTAL
                 setPadding(dp(14), dp(12), dp(14), dp(12))
                 background = GradientDrawable().apply {
@@ -767,28 +863,28 @@ object InkOverlayController : InkStrokeSink {
                 }
                 elevation = 10f * density
             }
-            card.addView(makeText("🖌️ Draw in app — approval", 13f, colorBlue, bold = true, maxLines = 1))
-            val label = appLabel.ifBlank { "current app" }
+            card.addView(makeText("🖌️ رسم داخل التطبيق — موافقة", 13f, colorBlue, bold = true, maxLines = 1))
+            val label = appLabel.ifBlank { "التطبيق الحالي" }
             card.addView(
                 makeText(
-                    "Will draw $strokeCount strokes on the \"$label\" canvas using touch gestures.", 14f, colorText,
+                    "سيتم رسم $strokeCount ضربة على كانفس «$label» عبر إيماءات القلم.", 14f, colorText,
                     bold = true, maxLines = 3
                 ).apply { setPadding(0, dp(6), 0, 0) }
             )
             card.addView(
                 makeText(
-                    "⏱️ Stops immediately if the keyboard opens or the app/window changes — approval expires in 25s.",
+                    "⏱️ يتوقف الرسم فوراً إذا ظهرت لوحة المفاتيح أو تغيّر التطبيق/النافذة — الموافقة صالحة 25 ثانية.",
                     11f, colorMuted, bold = false, maxLines = 3
                 ).apply { setPadding(0, dp(6), 0, 0) }
             )
             val row = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
-                layoutDirection = View.LAYOUT_DIRECTION_LTR
+                layoutDirection = View.LAYOUT_DIRECTION_RTL
                 gravity = Gravity.CENTER_VERTICAL
             }
-            val approve = actionButton("✅ Draw $strokeCount strokes", colorGreen, colorDark)
+            val approve = actionButton("✅ ارسم $strokeCount ضربة", colorGreen, colorDark)
             approve.setOnClickListener { if (!closed) finish(InkApprovalDecision.APPROVED) }
-            val reject = actionButton("⛔ Cancel", colorRed, colorText)
+            val reject = actionButton("⛔ إلغاء", colorRed, colorText)
             reject.setOnClickListener { if (!closed) finish(InkApprovalDecision.REJECTED) }
             row.addView(
                 approve,
@@ -820,7 +916,7 @@ object InkOverlayController : InkStrokeSink {
                 this.maxLines = maxLines
                 ellipsize = TextUtils.TruncateAt.END
                 includeFontPadding = false
-                layoutDirection = View.LAYOUT_DIRECTION_LTR
+                layoutDirection = View.LAYOUT_DIRECTION_RTL
             }
 
         private fun actionButton(label: String, bg: Int, fg: Int): TextView = TextView(ctx).apply {
@@ -832,7 +928,7 @@ object InkOverlayController : InkStrokeSink {
             setPadding(dp(6), dp(10), dp(6), dp(10))
             isClickable = true
             isFocusable = true
-            layoutDirection = View.LAYOUT_DIRECTION_LTR
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 setColor(bg)

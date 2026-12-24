@@ -44,7 +44,7 @@ class AndroidToolBox(private val context: Context) {
 
     companion object {
         // Keep the exact MediaStore Uri per filename so we overwrite IN-PLACE ("wt")
-        // instead of Android creating snapchat_friends (1).txt, (2).txt, etc.
+        // instead of Android creating duplicate numbered files like export (1).txt, (2).txt.
         private val downloadUriCache = mutableMapOf<String, Uri>()
 
         /**

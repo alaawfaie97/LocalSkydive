@@ -39,7 +39,9 @@ import kotlin.coroutines.resume
  *  - تمييز العنصر المستهدف على الشاشة: نافذة شفافة غير لامسة (`FLAG_NOT_TOUCHABLE`) ترسم إطاراً كهرمانياً
  *    نابضاً حول حدود العنصر (`ReviewTarget`) دون حجب اللمس عن التطبيق.
  *  - **إبطال تلقائي** ([StepReviewPolicy]): إذا تغيّر التطبيق/جيل النافذة، أو اختفى العنصر المستهدف،
- *    أو تحرّك أكثر من 8px، أو انتهت مهلة 25 ثانية → تُغلق النوافذ ويُعاد [Decision.INVALIDATED] مع السبب.
+ *    أو انتهت مهلة 25 ثانية → تُغلق النوافذ ويُعاد [Decision.INVALIDATED] مع السبب.
+ *  - **إعادة معايرة أثناء الانتظار:** تحرّك العنصر نفسه (نفس التسمية/النافذة) لا يُبطل الموافقة — تُحدَّث
+ *    حدود الهدف والإطار الكهرماني إلى موضعه الجديد ويستمر الانتظار ([StepReviewPolicy.pollDuringWait]).
  *  - «سماح مرة واحدة» توافق على الخطوة الحالية فقط (تُستهلك فوراً) — الخطوة التالية تحتاج موافقة جديدة.
  *  - النوافذ: `TYPE_ACCESSIBILITY_OVERLAY` عبر خدمة إمكانية الوصول أو `TYPE_APPLICATION_OVERLAY` احتياطاً إن توفر إذن Overlay.
  */
@@ -150,11 +152,16 @@ object StepReviewOverlay {
                     null
                 }
                 if (rt != null && fresh != null) {
-                    val current = StepReviewPolicy.findCurrentTarget(rt, fresh, request.targetIndex)
-                    val invalidation = StepReviewPolicy.targetChanged(rt, current)
-                    if (invalidation != StepReviewInvalidation.NONE) {
-                        finish(Decision.INVALIDATED, invalidation)
+                    val update = StepReviewPolicy.pollDuringWait(rt, fresh, request.targetIndex)
+                    if (update.invalidation != StepReviewInvalidation.NONE) {
+                        finish(Decision.INVALIDATED, update.invalidation)
                         return
+                    }
+                    val rebased = update.rebasedTarget
+                    if (rebased != null && rebased.hasBounds && (update.moved || rebased != rt)) {
+                        // إعادة معايرة مستمرة: العنصر نفسه (نفس التسمية/النافذة) تحرّك → حدّث الحدود والإطار وواصل الانتظار.
+                        reviewTarget = rebased
+                        highlightView?.moveTo(Rect(rebased.left, rebased.top, rebased.right, rebased.bottom))
                     }
                 }
                 handler.postDelayed(this, POLL_MS)
@@ -272,7 +279,7 @@ object StepReviewOverlay {
 
             val card = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
-                layoutDirection = View.LAYOUT_DIRECTION_LTR
+                layoutDirection = View.LAYOUT_DIRECTION_RTL
                 gravity = Gravity.CENTER_HORIZONTAL
                 setPadding(dp(14), dp(12), dp(14), dp(12))
                 background = GradientDrawable().apply {
@@ -284,34 +291,34 @@ object StepReviewOverlay {
                 elevation = 10f * density
             }
             card.addView(
-                makeText("🛡️ Review step before executing", 13f, colorAmber, bold = true, maxLines = 1)
+                makeText("🛡️ مراجعة الخطوة قبل التنفيذ", 13f, colorAmber, bold = true, maxLines = 1)
             )
-            val desc = StepReviewPolicy.sanitizeText(request.description, 140).ifBlank { "Step requires your approval" }
+            val desc = StepReviewPolicy.sanitizeText(request.description, 140).ifBlank { "خطوة تحتاج موافقتك" }
             card.addView(makeText(desc, 15f, colorText, bold = true, maxLines = 3).apply {
                 setPadding(0, dp(6), 0, 0)
             })
             if (request.targetLabel.isNotBlank()) {
                 card.addView(
-                    makeText("🎯 Target: \"${request.targetLabel}\"", 12f, colorBlueSoft, bold = false, maxLines = 2).apply {
+                    makeText("🎯 العنصر المستهدف: «${request.targetLabel}»", 12f, colorBlueSoft, bold = false, maxLines = 2).apply {
                         setPadding(0, dp(6), 0, 0)
                     }
                 )
             }
             card.addView(
                 makeText(
-                    "⏱️ \"Allow once\" applies to this step only — cancelled automatically if the window or target changes, or after 25s.",
+                    "⏱️ «سماح مرة واحدة» لهذه الخطوة فقط — تُلغى تلقائياً عند اختفاء العنصر أو تغيّر النافذة أو بعد 25 ثانية.",
                     11f, colorMuted, bold = false, maxLines = 3
                 ).apply { setPadding(0, dp(6), 0, 0) }
             )
 
             val row = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
-                layoutDirection = View.LAYOUT_DIRECTION_LTR
+                layoutDirection = View.LAYOUT_DIRECTION_RTL
                 gravity = Gravity.CENTER_VERTICAL
             }
-            val approve = actionButton("✅ Allow once", colorGreen, colorDark)
+            val approve = actionButton("✅ سماح مرة واحدة", colorGreen, colorDark)
             approve.setOnClickListener { if (!closed) finish(Decision.APPROVED) }
-            val reject = actionButton("⛔ Deny / Stop", colorRed, colorText)
+            val reject = actionButton("⛔ رفض/إيقاف", colorRed, colorText)
             reject.setOnClickListener { if (!closed) finish(Decision.REJECTED) }
             row.addView(
                 approve,
@@ -340,7 +347,7 @@ object StepReviewOverlay {
                 this.maxLines = maxLines
                 ellipsize = TextUtils.TruncateAt.END
                 includeFontPadding = false
-                layoutDirection = View.LAYOUT_DIRECTION_LOCALE
+                layoutDirection = View.LAYOUT_DIRECTION_RTL
             }
 
         private fun actionButton(label: String, bg: Int, fg: Int): TextView = TextView(ctx).apply {
@@ -409,6 +416,12 @@ object StepReviewOverlay {
             strokeWidth = 2.5f * density
         }
         var pulseAlpha: Float = 1f
+
+        /** إعادة معايرة الإطار إلى حدود العنصر بعد تحرّكه أثناء الانتظار (نفس الخيط الرئيسي). */
+        fun moveTo(newBox: Rect) {
+            box.set(newBox)
+            invalidate()
+        }
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)

@@ -350,12 +350,12 @@ object SkydiveEditor {
     }
 
     /**
-     * API 33+ — Submit search in the focused input via:
-     * `InputConnection.performEditorAction(IME_ACTION_SEARCH)` with full validation:
-     * - Field: focused, editable, visible, enabled, non-password/non-sensitive, not hint text.
-     * - Text: non-empty, matches expectedText (if given) with SHA-256 freshness check.
-     * - IME: attached to same package, pure IME_ACTION_SEARCH with no custom actionId/label.
-     * Adapted from `submitSearch` in EditorInput.kt (Freedive · MIT).
+     * API 33+ — إرسال البحث داخل الحقل المركّز عبر القائمة الحالية:
+     * `InputConnection.performEditorAction(IME_ACTION_SEARCH)` مع تحقق كامل قبل الإرسال:
+     * - الحقل: مركّز + قابل للتحرير + مرئي + مفعّل + ليس كلمة مرور/نوع إدخال حسّاس + ليس نص تلميح.
+     * - النص: غير فارغ، ومطابق للنص المتوقع (إن مُرِّر) بنفس البصمة (SHA-256) بعد إعادة القراءة.
+     * - الـIME: متصل بنفس الحزمة، إجراء الإدخال = IME_ACTION_SEARCH بلا actionId/actionLabel مخصّصين.
+     * مبني على `submitSearch` من EditorInput.kt (Freedive · MIT).
      */
     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
     fun submitViaInputConnection(
@@ -392,6 +392,7 @@ object SkydiveEditor {
             if (!hasFocusedInput(service, node)) return false
             val conn = ime.currentInputConnection ?: return false
 
+            // تحقق طزاجة أخير قبل الإرسال: النص لم يتغيّر وربط الـIME ما زال نفسه.
             if (!node.refresh()) return false
             val nowText = node.text?.toString()?.trim().orEmpty()
             if (nowText.isEmpty() || searchTextDigest(nowText) != digestBefore) return false
@@ -430,9 +431,11 @@ object SkydiveEditor {
         return same
     }
 
+    /** هل إجراء الإدخال الحالي هو "بحث" خالص (بلا actionId/actionLabel مخصّصين)؟ — نقي للاختبار. */
     fun isSearchImeAction(imeOptions: Int, actionId: Int, actionLabel: CharSequence?): Boolean =
         (imeOptions and IME_MASK_ACTION) == IME_ACTION_SEARCH && actionId == 0 && actionLabel.isNullOrEmpty()
 
+    /** بصمة SHA-256 للنص المُطبَّع (لمقارنة الاستعلام المراجَع قبل الإرسال حتى مع تعديل بنفس الطول). */
     fun searchTextDigest(text: String): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(text.trim().toByteArray(Charsets.UTF_8))
         val hex = "0123456789abcdef"

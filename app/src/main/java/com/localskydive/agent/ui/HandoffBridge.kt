@@ -1,5 +1,7 @@
 package com.localskydive.agent.ui
 
+import com.localskydive.agent.R
+
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -127,7 +129,7 @@ object HandoffBridge {
             )
 
             val notif = NotificationCompat.Builder(context, CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
+                .setSmallIcon(R.drawable.ic_stat_skydive)
                 .setContentTitle("🔐 Waiting for Manual Action")
                 .setContentText(message)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(message))

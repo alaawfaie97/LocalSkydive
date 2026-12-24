@@ -18,7 +18,7 @@ data class TaskLedger(
     val done: List<String> = emptyList(),
     val lastSuccessEvidence: String = "",
     val updatedAt: Long = 0L,
-    /** Real Snapchat @handles discovered when a display-name target's profile was opened. */
+    /** Real @handles discovered when a display-name target's profile was opened. */
     val handles: Map<String, String> = emptyMap()
 ) {
     val remaining: List<String>
@@ -37,7 +37,7 @@ data class TaskLedger(
 
     /**
      * Records the real @handle seen on a target's profile so the next run can open it directly
-     * with snapchat://add/{handle} instead of ambiguous in-app navigation.
+     * deep links instead of ambiguous in-app navigation.
      */
     fun withHandle(target: String, handle: String): TaskLedger {
         val clean = handle.trim().removePrefix("@")

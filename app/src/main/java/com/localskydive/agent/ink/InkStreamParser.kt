@@ -12,15 +12,20 @@ fun interface InkStrokeSink {
  * (مبني على `InkStream.kt` من LarryWg/freedive · رخصة MIT).
  *
  * لا تُمرَّر إلى صفحة الرسم إلا الصفوف المكتملة `<stroke>]` بعد التحقق من صحتها بنفس حدود
- * [InkDrawing.Builder] (ألوان 0..7 · عرض 1..8 · إحداثيات 0..100 · 2..64 نقطة/ضربة · ≤64 ضربة ·
- * ≤768 نقطة). أي صف تالف أو قوس إغلاق خارجي أو تجاوز حد الرد يوقف البث فوراً — فيبقى الرسم المبتور
- * غير معاين، والتحليل النهائي (`parseActionJson`) يرفض الرسم الكامل إن كان مقطوعاً أو خارج الحدود.
+ * [InkDrawing.Builder] للنمط [style] (v2.1.5: default = ألوان 0..7 · عرض 1..8 · إحداثيات صحيحة 0..100 ·
+ * 2..64 نقطة/ضربة · ≤64 ضربة · ≤768 نقطة — كما هي؛ fine = ألوان 0..11 · إحداثيات عشرية بخانة واحدة 0.0..100.0
+ * · 2..160 نقطة/ضربة · ≤128 ضربة · ≤2048 نقطة؛ bold = عرض 5..8 · ≤32 ضربة).
+ * أي صف تالف أو قوس إغلاق خارجي أو تجاوز حد الرد يوقف البث فوراً — فيبقى الرسم المبتور غير معاين،
+ * والتحليل النهائي (`parseActionJson`) يرفض الرسم الكامل إن كان مقطوعاً أو خارج حدود النمط.
  *
  * الصيغة المتوقعة: `{"action":"draw_ink","strokes":[[color,width,x,y,x,y,...],...],"reason":"..."}`
  */
-class InkStreamParser(private val emit: InkStrokeSink? = null) {
+class InkStreamParser(
+    private val emit: InkStrokeSink? = null,
+    private val style: InkStyle = InkStyle.DEFAULT
+) {
 
-    private val builder = InkDrawing.Builder()
+    private val builder = InkDrawing.Builder(style)
     private val pending = StringBuilder()
     private val preview = mutableListOf<InkStroke>()
     private var prefix = FIRST
@@ -65,13 +70,20 @@ class InkStreamParser(private val emit: InkStrokeSink? = null) {
 
     private fun readStroke(): InkStroke? {
         val start = prefix.find(pending)?.range?.last ?: return null
-        val values = pending.substring(start + 1).split(',', limit = InkDrawing.MAX_ROW + 1)
-        if (values.size > InkDrawing.MAX_ROW) return null
+        val values = pending.substring(start + 1).split(',', limit = style.maxRow + 1)
+        if (values.size > style.maxRow) return null
         val row = ArrayList<Int>(values.size)
-        for (value in values) {
+        for ((idx, value) in values.withIndex()) {
             val token = value.trim(' ', '\t', '\r', '\n')
-            if (!INTEGER.matches(token)) return null
-            row.add(token.toIntOrNull() ?: return null)
+            if (style.decimals && idx >= 2) {
+                // v2.1.5 — fine: إحداثيات عشرية بخانة واحدة (0.0..100.0) تُحوَّل لأعشار 0..1000
+                if (!DECIMAL.matches(token)) return null
+                val number = token.toDoubleOrNull() ?: return null
+                row.add(style.coordFromNumber(number) ?: return null)
+            } else {
+                if (!INTEGER.matches(token)) return null
+                row.add(token.toIntOrNull() ?: return null)
+            }
         }
         return builder.add(row) ?: run {
             // Missing closing bracket / short row / out-of-range value → reject and end preview.
@@ -85,6 +97,7 @@ class InkStreamParser(private val emit: InkStrokeSink? = null) {
         private val FIRST = Regex("""^$WS\{$WS"action"$WS:$WS"draw_ink"$WS,$WS"strokes"$WS:$WS\[$WS\[""")
         private val NEXT = Regex("""^$WS,$WS\[$WS""")
         private val INTEGER = Regex("""0|[1-9][0-9]{0,2}""")
+        private val DECIMAL = Regex("""(?:0|[1-9][0-9]{0,2})(?:\.[0-9])?""")
     }
 }
 

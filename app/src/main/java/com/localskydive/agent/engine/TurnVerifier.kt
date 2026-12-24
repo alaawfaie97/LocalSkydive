@@ -30,38 +30,53 @@ object TurnVerifier {
     /**
      * حكم المضيف على إجراء بعد إعادة قراءة الشاشة فعلياً.
      * [diff] نتيجة ScreenVerifier.computeChangeScore (أو null إن تعذّرت إعادة القراءة).
+     * [pixelChangeRatio] نسبة تغيّر البكسل (0..1) لإيماءات الرسم/السحب التي لا تغيّر الشجرة —
+     * عند ≥ 2% تُعتبر الإيماءة **VERIFIED بدليل البكسل** (سطر لوج 🖌️ بدل «no-effect»).
      */
     fun judge(
         actionKind: String,
         actionDesc: String,
         targetKey: String,
         diff: ScreenVerifier.DiffResult?,
-        producedChange: Boolean
+        producedChange: Boolean,
+        pixelChangeRatio: Double? = null
     ): Result {
         val score = diff?.score ?: 0.0
+        val pixelRatio = pixelChangeRatio?.takeIf { it >= PixelVerifier.DRAWING_PIXEL_CHANGE_THRESHOLD }
+        val pixelVerified = pixelRatio != null && (diff == null || !diff.changed)
         val verdict = when {
             producedChange && diff != null && diff.changed -> Verdict.VERIFIED
+            producedChange && pixelVerified -> Verdict.VERIFIED
             producedChange -> Verdict.VERIFIED
             diff == null -> Verdict.UNVERIFIED
             else -> Verdict.NO_EFFECT
         }
-        val evidence = when (verdict) {
-            Verdict.VERIFIED ->
+        val pixelPct = pixelRatio?.let { String.format(Locale.US, "%.1f", it * 100.0) }.orEmpty()
+        val evidence = when {
+            verdict == Verdict.VERIFIED && pixelVerified ->
+                if (actionKind == "tap") "Pixel change $pixelPct% — colour/drawing UI updated"
+                else "Pixel change $pixelPct% — drawing stroke applied"
+            verdict == Verdict.VERIFIED ->
                 if (diff != null) {
                     "ΔS=${fmtScore(diff.score)} +${diff.addedLabels.size}/-${diff.removedLabels.size} (${diff.summary.replace('\n', ' ').take(72)})"
                 } else "host change confirmed"
-            Verdict.NO_EFFECT ->
+            verdict == Verdict.NO_EFFECT ->
                 "ΔS=${fmtScore(score)} — 0 host change after ${actionDesc.replace('\n', ' ').take(56)}"
-            Verdict.UNVERIFIED ->
+            else ->
                 "no host re-read possible after ${actionDesc.replace('\n', ' ').take(56)}"
         }
         val tag = targetKey.replace('\n', ' ').take(28)
         val verdictText = verdict.name.lowercase(Locale.US).replace('_', '-')
+        val logLine = if (verdict == Verdict.VERIFIED && pixelVerified) {
+            "🖌️ TurnVerifier: $actionKind[$tag] → verified (pixel ${pixelPct}%)"
+        } else {
+            "🛡️ TurnVerifier: $actionKind[$tag] → $verdictText (ΔS=${fmtScore(score)})"
+        }
         return Result(
             verdict = verdict,
             score = score,
             evidence = evidence,
-            logLine = "🛡️ TurnVerifier: $actionKind[$tag] → $verdictText (ΔS=${fmtScore(score)})"
+            logLine = logLine
         )
     }
 

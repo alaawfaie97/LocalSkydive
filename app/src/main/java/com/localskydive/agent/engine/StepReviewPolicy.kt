@@ -8,29 +8,74 @@ import kotlin.math.abs
 /**
  * Freedive Phase 3 — وضع مراجعة الخطوة قبل التنفيذ (مبني على ControlPlan.kt / ControlStep.kt من LarryWg/freedive · MIT).
  *
- *  - QUICK (الافتراضي): مراجعة التعديلات/الكتابة/السحب والضغط المطوّل فقط
+ *  - OFF (الافتراضي · «بدون مراجعة»): لا مراجعة لأي إجراء — صفر شريط مراجعة (type / long_press / drag / press_key / tap …).
+ *  - QUICK («سريع»): مراجعة التعديلات/الكتابة/السحب والضغط المطوّل فقط
  *    (type · drag · draw_path(s) · draw_shape · long_press · press_key للحذف/المسح).
- *  - STRICT: مراجعة كل خطوة تفاعلية تُغيّر تطبيقاً آخر قبل تنفيذها
+ *  - STRICT («كل خطوة»): مراجعة كل خطوة تفاعلية تُغيّر تطبيقاً آخر قبل تنفيذها
  *    (tap_element · tap · long_press · drag · draw_* · type · press_key · scroll · scroll_to_text · back · home).
  *  - الخطوات المعلوماتية البحتة (find_element · zoom_inspect · annotate · announce · point_to_element) لا تُراجَع أبداً.
  *  - «سماح مرة واحدة» = موافقة لخطوة واحدة فقط، وتُبطَل تلقائياً إذا تغيّر التطبيق/النافذة أو اختفى العنصر
- *    المستهدف أو تحرّك (أكثر من 8px) أو انتهت مهلة 25 ثانية (ControlScreen.canContinue).
+ *    المستهدف أو انتهت مهلة 25 ثانية (ControlScreen.canContinue). تحرّك العنصر (نفس التسمية/نفس النافذة)
+ *    لا يُبطل الموافقة: أثناء الانتظار تُعاد معايرة حدود الهدف إليه ([pollDuringWait])، وعند الموافقة
+ *    يُفحص الطزاجة ([checkFreshness]) ويُنفَّذ على موضعه الجديد — الإلغاء للاختفاء/تغيّر النافذة/الغموض فقط.
  */
 enum class StepReviewMode(val id: String) {
-    /** مراجعة التعديلات/الكتابة/السحب والضغط المطوّل فقط (الافتراضي). */
+    /** بدون مراجعة (الافتراضي) — لا شريط مراجعة لأي خطوة. */
+    OFF("off"),
+
+    /** مراجعة التعديلات/الكتابة/السحب والضغط المطوّل فقط. */
     QUICK("quick"),
 
     /** مراجعة كل خطوة تفاعلية قبل التنفيذ. */
     STRICT("strict");
 
     companion object {
-        fun fromId(raw: String?): StepReviewMode =
-            if (raw?.trim()?.lowercase() == STRICT.id) STRICT else QUICK
+        /** أي قيمة غير معروفة/فارغة تعود إلى OFF (بدون مراجعة) — لا مراجعة بلا طلب صريح. */
+        fun fromId(raw: String?): StepReviewMode = when (raw?.trim()?.lowercase()) {
+            STRICT.id -> STRICT
+            QUICK.id -> QUICK
+            else -> OFF
+        }
     }
 }
 
 /** سبب إبطال موافقة «سماح مرة واحدة». */
 enum class StepReviewInvalidation { NONE, EXPIRED, WINDOW_CHANGED, ELEMENT_GONE, ELEMENT_MOVED }
+
+/** نتيجة فحص طزاجة الهدف على لقطة طازجة لحظة الموافقة (قبل التنفيذ). */
+enum class StepReviewFreshness {
+    /** العنصر كما هو في نفس التطبيق/النافذة. */
+    FRESH,
+    /** العنصر نفسه (نفس التسمية/النافذة) تحرّك — يُنفَّذ على موضعه الجديد. */
+    MOVED,
+    /** أكثر من عنصر مختلف بنفس التسمية بلا فهرس صالح — يُعاد قراءة الشاشة (RETRY بلا توقف صامت). */
+    AMBIGUOUS,
+    /** اختفى العنصر (لا مطابق للتسمية) — يُلغى التنفيذ ويُعاد قراءة الشاشة (RETRY). */
+    ELEMENT_GONE,
+    /** تغيّر التطبيق/جيل النافذة — يُلغى التنفيذ ويُعاد قراءة الشاشة (RETRY). */
+    WINDOW_CHANGED;
+
+    /** هل يُسمح بالتنفيذ على العنصر المُعاد حلّه؟ (ثابت/متحرّك = نعم · غامض/مختفٍ/نافذة أخرى = لا). */
+    val allowsExecution: Boolean
+        get() = this == FRESH || this == MOVED
+}
+
+/** نتيجة [StepReviewPolicy.checkFreshness] — الحكم + الهدف المُعاد حلّه على اللقطة الطازجة + فهرسه الجديد. */
+data class StepReviewFreshnessResult(
+    val verdict: StepReviewFreshness,
+    val current: ReviewTarget? = null,
+    /** فهرس SoM للعنصر المُعاد حلّه في اللقطة الطازجة (أو -1 إن لم يُحلّ عنصر). */
+    val resolvedIndex: Int = -1
+) {
+    val allowsExecution: Boolean get() = verdict.allowsExecution
+}
+
+/** نتيجة دورة مراقبة واحدة أثناء انتظار قرار المستخدم: إبطال؟ + الهدف المُعاد ضبط حدوده (إعادة معايرة). */
+data class StepReviewPollUpdate(
+    val invalidation: StepReviewInvalidation = StepReviewInvalidation.NONE,
+    val rebasedTarget: ReviewTarget? = null,
+    val moved: Boolean = false
+)
 
 /**
  * لقطة مرجعية للهدف المستهدف بالمراجعة (التطبيق + جيل النافذة + حدود العنصر) تُقارن بها الشاشة الحيّة.
@@ -83,12 +128,25 @@ object StepReviewPolicy {
 
     fun isStrict(raw: String?): Boolean = normalizeMode(raw) == StepReviewMode.STRICT
 
+    /**
+     * ترحيل التفضيل من الإصدار السابق (كان مفتاحاً ثنائياً STRICT فقط):
+     *  - "strict" يبقى STRICT.
+     *  - أي شيء آخر (بما فيه "quick" الذي كان القيمة الافتراضية للمفتاح المطفأ، أو قيمة فارغة) يصبح OFF
+     *    حتى لا يرى مستخدم قديم شريط مراجعة لم يطلبه.
+     * يُستدعى مرة واحدة فقط عند أول تشغيل بعد التحديث (AgentPreferences).
+     */
+    fun migrateLegacyMode(raw: String?): StepReviewMode =
+        if (raw?.trim()?.lowercase() == StepReviewMode.STRICT.id) StepReviewMode.STRICT else StepReviewMode.OFF
+
     /** نوع الإجراء (كما تُمرَّر لـ[requiresReview]) من [VlmAction]؛ نص فارغ للإجراءات غير المدرجة. */
     fun kindOf(action: VlmAction): String = when (action) {
         is VlmAction.TapElement -> "tap_element"
         is VlmAction.Tap -> "tap"
         is VlmAction.LongPress -> "long_press"
         is VlmAction.Drag -> "drag"
+        is VlmAction.DrawPath -> "draw_path"
+        is VlmAction.DrawPaths -> "draw_paths"
+        is VlmAction.DrawShape -> "draw_shape"
         is VlmAction.Type -> "type"
         is VlmAction.PressKey -> "press_key"
         is VlmAction.Scroll -> "scroll"
@@ -117,11 +175,12 @@ object StepReviewPolicy {
         else -> -1
     }
 
-    /** هل تستوجب هذه الخطوة مراجعةً قبل التنفيذ حسب [mode]؟ */
+    /** هل تستوجب هذه الخطوة مراجعةً قبل التنفيذ حسب [mode]؟ (OFF = صفر مراجعة دائماً). */
     fun requiresReview(mode: StepReviewMode, actionKind: String, detail: String = ""): Boolean {
         val kind = actionKind.trim().lowercase()
         if (kind.isEmpty()) return false
         return when (mode) {
+            StepReviewMode.OFF -> false
             StepReviewMode.STRICT -> kind in STRICT_KINDS
             StepReviewMode.QUICK ->
                 kind in QUICK_KINDS || (kind == "press_key" && detail.trim().lowercase() in QUICK_EDIT_KEYS)
@@ -193,7 +252,8 @@ object StepReviewPolicy {
      * يبحث عن العنصر المستهدف في لقطة طازجة ويعيد هدفاً محدّثاً:
      *  - تغيّر التطبيق/جيل النافذة → يعيد هدفاً ببيانات جديدة (فيُبلَّغ [StepReviewInvalidation.WINDOW_CHANGED]).
      *  - اختفاء العنصر (لا تسمية مطابقة) → null (فيُبلَّغ [StepReviewInvalidation.ELEMENT_GONE]).
-     *  - بدون حدود (بلا عنصر) → يعيد [target] نفسه ما دام التطبيق/النافذة كما هما.
+     *  - بدون حدود (بلا عنصر) أو بلا تسمية (حقل فارغ بلا وصف) → يعيد [target] نفسه ما دام التطبيق/النافذة كما هما.
+     *  - العنصر نفسه في مكان جديد → يعيد هدفاً بحدوده الجديدة (إعادة معايرة — ليس إبطالاً).
      */
     fun findCurrentTarget(target: ReviewTarget, snapshot: ScreenSnapshot, index: Int = -1): ReviewTarget? {
         if (snapshot.packageName != target.packageName || snapshot.windowGeneration != target.windowGeneration) {
@@ -201,16 +261,152 @@ object StepReviewPolicy {
         }
         if (!target.hasBounds) return target
         val key = labelKey(target.label)
+        // بلا تسمية لا يمكن التحقق من العنصر بالتسمية → لا إبطال زائف (المهلة 25 ثانية تحسم).
+        if (key.isEmpty()) return target
         val byIndex = if (index >= 0) snapshot.findByIndex(index) else null
-        val indexHit = byIndex?.takeIf {
-            key.isNotEmpty() && !it.isPassword && it.displayLabel.isNotBlank() && labelKey(it.displayLabel) == key
-        }
-        val el = indexHit ?: if (key.isEmpty()) null else snapshot.elements
+        val indexHit = byIndex?.takeIf { !it.isPassword && it.displayLabel.isNotBlank() && labelKey(it.displayLabel) == key }
+        val el = indexHit ?: snapshot.elements
             .filter { !it.isPassword && it.displayLabel.isNotBlank() && labelKey(it.displayLabel) == key }
             .minByOrNull { rectDistance(it.effectiveBounds, target) }
-        if (el == null) return null
+            ?: return null
         val b = el.effectiveBounds
         return target.copy(left = b.left, top = b.top, right = b.right, bottom = b.bottom)
+    }
+
+    /**
+     * دورة مراقبة أثناء **انتظار قرار المستخدم** (تستدعيها [com.localskydive.agent.overlay.StepReviewOverlay] كل 500ms):
+     *  - تغيّر التطبيق/جيل النافذة → [StepReviewInvalidation.WINDOW_CHANGED].
+     *  - اختفاء العنصر (لا مطابق للتسمية) → [StepReviewInvalidation.ELEMENT_GONE].
+     *  - العنصر نفسه (نفس التسمية/النافذة) تحرّك → **لا إبطال**: يُعاد ضبط الحدود إلى موضعه الحالي
+     *    (`rebasedTarget` + `moved=true`) ويستمر الانتظار.
+     * الإبطال التلقائي أثناء الانتظار يبقى فقط للاختفاء أو تغيّر النافذة أو انتهاء المهلة (25 ثانية).
+     */
+    fun pollDuringWait(target: ReviewTarget, snapshot: ScreenSnapshot, index: Int = -1): StepReviewPollUpdate {
+        if (snapshot.packageName != target.packageName || snapshot.windowGeneration != target.windowGeneration) {
+            return StepReviewPollUpdate(invalidation = StepReviewInvalidation.WINDOW_CHANGED)
+        }
+        val current = findCurrentTarget(target, snapshot, index)
+            ?: return StepReviewPollUpdate(invalidation = StepReviewInvalidation.ELEMENT_GONE)
+        val moved = target.hasBounds && current.hasBounds && current.movedFrom(target, BOUNDS_TOLERANCE_PX)
+        return StepReviewPollUpdate(
+            invalidation = StepReviewInvalidation.NONE,
+            rebasedTarget = current,
+            moved = moved
+        )
+    }
+
+    /**
+     * فحص الطزاجة بعد موافقة المستخدم («سماح مرة واحدة») وقبل التنفيذ على لقطة طازجة:
+     *  - تغيّر التطبيق/جيل النافذة → [StepReviewFreshness.WINDOW_CHANGED].
+     *  - لا عنصر مطابق للتسمية → [StepReviewFreshness.ELEMENT_GONE].
+     *  - أكثر من عنصر مختلف بنفس التسمية بلا فهرس صالح → [StepReviewFreshness.AMBIGUOUS] (إعادة قراءة بدل تخمين).
+     *  - العنصر نفسه في مكان جديد → [StepReviewFreshness.MOVED] (يُنفَّذ على موضعه الجديد).
+     *  - كما هو → [StepReviewFreshness.FRESH].
+     * العناصر المتراكبة/المتطابقة الموضع بنفس التسمية (صف + نصّه داخل نفس الحدود) عنصر واحد وليست غموضاً.
+     */
+    fun checkFreshness(
+        target: ReviewTarget,
+        snapshot: ScreenSnapshot,
+        index: Int = -1,
+        tolerancePx: Int = BOUNDS_TOLERANCE_PX
+    ): StepReviewFreshnessResult {
+        if (snapshot.packageName != target.packageName || snapshot.windowGeneration != target.windowGeneration) {
+            return StepReviewFreshnessResult(
+                StepReviewFreshness.WINDOW_CHANGED,
+                target.copy(packageName = snapshot.packageName, windowGeneration = snapshot.windowGeneration)
+            )
+        }
+        if (!target.hasBounds) return StepReviewFreshnessResult(StepReviewFreshness.FRESH, target)
+        val key = labelKey(target.label)
+        if (key.isEmpty()) return StepReviewFreshnessResult(StepReviewFreshness.FRESH, target)
+        val byIndex = if (index >= 0) snapshot.findByIndex(index) else null
+        val indexHit = byIndex?.takeIf { !it.isPassword && it.displayLabel.isNotBlank() && labelKey(it.displayLabel) == key }
+        val el: UiElement = if (indexHit != null) {
+            indexHit
+        } else {
+            val matches = distinctSameLabelElements(
+                snapshot.elements.filter { !it.isPassword && it.displayLabel.isNotBlank() && labelKey(it.displayLabel) == key }
+            )
+            when (matches.size) {
+                0 -> return StepReviewFreshnessResult(StepReviewFreshness.ELEMENT_GONE, null)
+                1 -> matches[0]
+                else -> return StepReviewFreshnessResult(StepReviewFreshness.AMBIGUOUS, target)
+            }
+        }
+        val b = el.effectiveBounds
+        val current = target.copy(left = b.left, top = b.top, right = b.right, bottom = b.bottom)
+        val verdict = if (target.movedFrom(current, tolerancePx)) StepReviewFreshness.MOVED else StepReviewFreshness.FRESH
+        return StepReviewFreshnessResult(verdict, current, resolvedIndex = el.index)
+    }
+
+    /**
+     * إعادة توجيه الإجراء بعد موافقة المراجعة إلى العنصر/الموضع الجديد (خصوصاً عند [StepReviewFreshness.MOVED]):
+     *  - [VlmAction.TapElement]: `index` ← [StepReviewFreshnessResult.resolvedIndex] (إن ≥ 0) و`label` ← تسمية الهدف إن كان فارغاً.
+     *  - [VlmAction.LongPress]: إن كان موجّهاً بفهرس (`index >= 0`) يُحدَّث الفهرس والتسمية الفارغة؛ وإن كان بإحداثيات خام يُنقل إلى مركز الحدود الجديدة.
+     *  - [VlmAction.Tap]: يُنقل `x, y` إلى مركز الحدود الجديدة (عند وجود حدود).
+     * لا تُعاد التوجيه إلا عند MOVED (FRESH/غير المسموح وبلا حدود/غيرها يعيد نفس الإجراء بلا تغيير).
+     */
+    fun retargetActionAfterReview(action: VlmAction, check: StepReviewFreshnessResult): VlmAction {
+        if (check.verdict != StepReviewFreshness.MOVED) return action
+        val current = check.current ?: return action
+        val resolvedIndex = check.resolvedIndex
+        val labelForBlank = current.label
+        return when (action) {
+            is VlmAction.TapElement -> {
+                val idx = if (resolvedIndex >= 0) resolvedIndex else action.index
+                val lbl = action.label.ifBlank { labelForBlank }
+                if (idx == action.index && lbl == action.label) action else action.copy(index = idx, label = lbl)
+            }
+            is VlmAction.LongPress -> {
+                if (action.index >= 0) {
+                    val idx = if (resolvedIndex >= 0) resolvedIndex else action.index
+                    val lbl = action.label.ifBlank { labelForBlank }
+                    if (idx == action.index && lbl == action.label) action else action.copy(index = idx, label = lbl)
+                } else if (current.hasBounds) {
+                    action.copy(
+                        x = ((current.left + current.right) / 2).toFloat(),
+                        y = ((current.top + current.bottom) / 2).toFloat()
+                    )
+                } else {
+                    action
+                }
+            }
+            is VlmAction.Tap -> if (current.hasBounds) {
+                action.copy(
+                    x = ((current.left + current.right) / 2).toFloat(),
+                    y = ((current.top + current.bottom) / 2).toFloat()
+                )
+            } else {
+                action
+            }
+            else -> action
+        }
+    }
+
+    /** رسالة عربية لنتيجة فحص الطزاجة عند الموافقة (تُسجَّل في اللوج والـHistory عند الإلغاء/التحرّك). */
+    fun freshnessMessage(verdict: StepReviewFreshness): String = when (verdict) {
+        StepReviewFreshness.FRESH -> ""
+        StepReviewFreshness.MOVED -> "تحرّك العنصر المستهدف — يُنفَّذ على موضعه الجديد"
+        StepReviewFreshness.AMBIGUOUS -> "أكثر من عنصر بنفس التسمية — يُعاد قراءة الشاشة لاختيار عنصر محدد"
+        StepReviewFreshness.ELEMENT_GONE -> invalidationMessage(StepReviewInvalidation.ELEMENT_GONE)
+        StepReviewFreshness.WINDOW_CHANGED -> invalidationMessage(StepReviewInvalidation.WINDOW_CHANGED)
+    }
+
+    /** يدمج العناصر المتراكبة/المتطابقة الموضع (نفس المركز ±8px) في عنصر واحد حتى لا تُحتسب غموضاً. */
+    private fun distinctSameLabelElements(matches: List<UiElement>): List<UiElement> {
+        val distinct = ArrayList<UiElement>(matches.size)
+        for (m in matches) {
+            val b = m.effectiveBounds
+            val cx = (b.left + b.right) / 2
+            val cy = (b.top + b.bottom) / 2
+            val sameSpot = distinct.any { d ->
+                val db = d.effectiveBounds
+                abs((db.left + db.right) / 2 - cx) <= BOUNDS_TOLERANCE_PX &&
+                    abs((db.top + db.bottom) / 2 - cy) <= BOUNDS_TOLERANCE_PX
+            }
+            if (!sameSpot) distinct.add(m)
+        }
+        return distinct
     }
 
     /** مقارنة الهدف المرجعي بالهدف الحالي (بلا فحص المهلة): تغيّر نافذة/اختفاء/تحرّك. */

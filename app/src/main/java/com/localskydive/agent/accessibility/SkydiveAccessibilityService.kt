@@ -7,10 +7,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Bitmap
-import android.graphics.Path
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
@@ -27,6 +27,8 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import androidx.annotation.RequiresApi
+import com.localskydive.agent.engine.DrawDebugRecorder
+import com.localskydive.agent.engine.PixelVerifier
 import com.localskydive.agent.overlay.SkydiveOverlays
 import com.localskydive.agent.overlay.TapIndicatorOverlay
 import kotlinx.coroutines.delay
@@ -101,6 +103,16 @@ class SkydiveAccessibilityService : AccessibilityService() {
             service = this,
             screenSizeProvider = ::getScreenSize
         )
+    }
+
+    /**
+     * t_684b3f7d: منفّذ خلفي لاستدعاء takeScreenshot من كود غير معلّق (حلقة الرجوع التلقائي) — لا نستخدم
+     * mainExecutor هنا حتى لا يحدث deadlock حين يكون الخيط الرئيسي منتظراً بـCountDownLatch.
+     */
+    private val frameThumbExecutor: java.util.concurrent.ExecutorService by lazy {
+        java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "skydive-frame-thumb").apply { isDaemon = true }
+        }
     }
 
     private val screenOffReceiver = object : BroadcastReceiver() {
@@ -1022,7 +1034,7 @@ class SkydiveAccessibilityService : AccessibilityService() {
             val isChecked = node.isChecked
             val isSelected = node.isSelected
 
-            // Promote descendant text onto unlabeled clickable containers (Compose / React Native / Snapchat / WhatsApp).
+            // Promote descendant text onto unlabeled clickable containers (Compose / React Native / messaging apps).
             var promotedLabel = ""
             if (onScreen && !isOccluded && !isPassword && (clickable || longClickable) &&
                 rawText.isBlank() && rawDesc.isBlank() && node.childCount > 0
@@ -1237,6 +1249,9 @@ class SkydiveAccessibilityService : AccessibilityService() {
         return gestureController.tapAt(safeX, safeY, durationMs)
     }
 
+    /** نقرة بلا انتظار — الوحيدة المسموحة من كود غير suspend على الخيط الرئيسي (راجع [SkydiveGesture.tapNoWait]). */
+    fun tapNoWait(x: Float, y: Float): Boolean = gestureController.tapNoWait(x, y)
+
     suspend fun longPressAt(x: Float, y: Float, durationMs: Long = 650L): Boolean {
         val (w, h) = getScreenSize()
         val safeX = x.coerceIn(1f, (w - 1).coerceAtLeast(1).toFloat())
@@ -1248,8 +1263,9 @@ class SkydiveAccessibilityService : AccessibilityService() {
     suspend fun swipePath(
         points: List<Pair<Float, Float>>,
         durationMs: Long = 350L,
-        addAntiFlingSettle: Boolean = false
-    ): Boolean = gestureController.swipePath(points, durationMs, addAntiFlingSettle)
+        addAntiFlingSettle: Boolean = false,
+        startTimeMs: Long = 0L
+    ): Boolean = gestureController.swipePath(points, durationMs, addAntiFlingSettle, startTimeMs)
 
     suspend fun dragBetween(
         fromX: Float,
@@ -1260,7 +1276,10 @@ class SkydiveAccessibilityService : AccessibilityService() {
         holdBeforeMoveMs: Long = 0L
     ): Boolean = gestureController.dragBetween(fromX, fromY, toX, toY, durationMs, holdBeforeMoveMs)
 
-    /** Freedive Phase 5 — Continuous pen stroke (Cubic Bézier Path) on an external drawing canvas. */
+    /**
+     * Freedive Phase 5 — ضربة قلم متصلة (Path منحنيات Cubic Bézier جاهزة بإحداثيات الشاشة) داخل كانفس
+     * تطبيق رسم خارجي. نفس مسار [SkydiveGesture.inkStroke] (تحقق من حركة الضربة قبلها في المنفّذ).
+     */
     suspend fun inkStrokePath(path: Path, durationMs: Long): Boolean =
         gestureController.inkStroke(path, durationMs)
 
@@ -1272,10 +1291,9 @@ class SkydiveAccessibilityService : AccessibilityService() {
         durationMs: Long = 32L
     ): Boolean = gestureController.dragPhaseSuspend(gestureId, phase, x, y, durationMs)
 
-    fun cancelActiveGesture(gestureId: Long? = null) = gestureController.cancelActiveGesture(gestureId)
-
     /**
-     * Freedive Phase 1 — Drag element to element via Native Drag (API 32+) with path fallback.
+     * Freedive Phase 1 — سحب عنصر إلى عنصر عبر Native Drag (API 32+) مع fallback لسحب بالمسار.
+     * راجع [SkydiveGesture.dragElementToElement].
      */
     suspend fun dragElementToElement(
         from: UiElement,
@@ -1294,6 +1312,8 @@ class SkydiveAccessibilityService : AccessibilityService() {
     ): SkydiveGesture.DragMode = gestureController.dragElementToElement(
         from, to, fallbackFromX, fallbackFromY, fallbackToX, fallbackToY, durationMs
     )
+
+    fun cancelActiveGesture(gestureId: Long? = null) = gestureController.cancelActiveGesture(gestureId)
 
     suspend fun findElementAndTap(query: String, snapshot: ScreenSnapshot? = null): UiElement? {
         val snap = snapshot ?: captureScreenSnapshot()
@@ -1446,16 +1466,18 @@ class SkydiveAccessibilityService : AccessibilityService() {
         )
     }
 
-    fun getFocusedEditableInfo(): SkydiveEditor.FocusedEditableInfo? {
-        return SkydiveEditor.getFocusedEditableInfo(this)
-    }
-
     /**
-     * Freedive Phase 1 — Submit search in focused input via InputConnection on API 33+.
+     * Freedive Phase 1 — إرسال البحث داخل الحقل المركّز عبر
+     * InputConnection.performEditorAction(IME_ACTION_SEARCH) على API 33+ فقط
+     * بعد التحقق من الحقل والنص (لا يفعل شيئاً على الأجهزة الأقدم).
      */
     fun submitViaInputConnection(expectedText: String? = null, targetWindowId: Int = -1): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
         return SkydiveEditor.submitViaInputConnection(this, expectedText, targetWindowId)
+    }
+
+    fun getFocusedEditableInfo(): SkydiveEditor.FocusedEditableInfo? {
+        return SkydiveEditor.getFocusedEditableInfo(this)
     }
 
     fun performGlobalActionSafe(actionName: String): Boolean {
@@ -1486,20 +1508,196 @@ class SkydiveAccessibilityService : AccessibilityService() {
     suspend fun captureScreenshotBase64(
         maxWidth: Int = 540,
         jpegQuality: Int = 68,
-        somSnapshot: ScreenSnapshot? = null
-    ): String? = captureScreenshotWithEpoch(maxWidth, jpegQuality, somSnapshot)?.base64
+        somSnapshot: ScreenSnapshot? = null,
+        nativeFrameSink: ((Bitmap) -> Unit)? = null
+    ): String? = captureScreenshotWithEpoch(maxWidth, jpegQuality, somSnapshot, nativeFrameSink)?.base64
+
+    /**
+     * 🖌️ v2.1.0 — لقطة مصغّرة (64×64 افتراضياً) لمقارنة البكسل قبل/بعد إيماءات الرسم.
+     * الرسم على الكانفس (Samsung Notes / PENUP) لا يغيّر شجرة إمكانية الوصول إطلاقاً، فهذه اللقطة
+     * هي الدليل البديل الذي يمرّر إلى PixelVerifier.compare (مع استثناء صفوف شريط الحالة).
+     */
+    suspend fun captureVerificationThumb(
+        sampleWidth: Int = 64,
+        sampleHeight: Int = 64
+    ): PixelVerifier.Thumb? {
+        val w = sampleWidth.coerceIn(8, 128)
+        val h = sampleHeight.coerceIn(8, 128)
+        val full = captureSoftwareBitmap() ?: return null
+        try {
+            val scaled = Bitmap.createScaledBitmap(full, w, h, true)
+            if (scaled !== full && !full.isRecycled) full.recycle()
+            val pixels = IntArray(w * h)
+            scaled.getPixels(pixels, 0, w, 0, 0, w, h)
+            if (!scaled.isRecycled) scaled.recycle()
+            return PixelVerifier.thumbFromArgb(pixels, w, h)
+        } catch (e: Throwable) {
+            Log.w(TAG, "captureVerificationThumb failed", e)
+            try {
+                if (!full.isRecycled) full.recycle()
+            } catch (_: Throwable) {
+            }
+            return null
+        }
+    }
+
+    /**
+     * t_684b3f7d: إطار مصغّر رخيص (48×48 افتراضياً) للتحقق من «هل تغيّرت الشاشة بعد Back؟» من كود
+     * non-blocking fallback loop on the main thread). Accessibility trees may occasionally stay unchanged
+     * تبقى مطابقة حرفياً بعد Back بينما الشاشة المرئية تغيّرت — الفريم هو الدليل.
+     *
+     * takeScreenshot يُستدعى بـ[frameThumbExecutor] الخلفي + CountDownLatch (لا mainExecutor) حتى لا
+     * يحدث deadlock مع الخيط الرئيسي المنتظر. يُرجع null عند تعذّر الالتقاط/المهلة (المنفّذ يرجع لسلوك
+     * الشجرة). التكلفة: لقطة واحدة ثم تصغيرها لـ[sampleSize]² وتحرير الأصل فوراً.
+     */
+    fun captureFrameThumbBlocking(
+        sampleSize: Int = 48,
+        timeoutMs: Long = 1200L
+    ): PixelVerifier.Thumb? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        val n = sampleSize.coerceIn(16, 128)
+        val latch = java.util.concurrent.CountDownLatch(1)
+        val holder = java.util.concurrent.atomic.AtomicReference<Bitmap?>(null)
+        val timedOut = java.util.concurrent.atomic.AtomicBoolean(false)
+        try {
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                frameThumbExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        try {
+                            val hwBuffer = screenshot.hardwareBuffer
+                            val hwBitmap = Bitmap.wrapHardwareBuffer(hwBuffer, screenshot.colorSpace)
+                            hwBuffer.close()
+                            if (hwBitmap != null) {
+                                val swBitmap = hwBitmap.copy(Bitmap.Config.ARGB_8888, true)
+                                hwBitmap.recycle()
+                                if (timedOut.get()) {
+                                    if (swBitmap != null && !swBitmap.isRecycled) swBitmap.recycle()
+                                } else {
+                                    holder.set(swBitmap)
+                                }
+                            }
+                        } catch (_: Throwable) {
+                        } finally {
+                            latch.countDown()
+                        }
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        latch.countDown()
+                    }
+                }
+            )
+            if (!latch.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                timedOut.set(true)
+                holder.getAndSet(null)?.let { b ->
+                    try {
+                        if (!b.isRecycled) b.recycle()
+                    } catch (_: Throwable) {
+                    }
+                }
+                return null
+            }
+        } catch (_: Throwable) {
+            timedOut.set(true)
+            return null
+        }
+        val full = holder.getAndSet(null) ?: return null
+        return try {
+            val scaled = Bitmap.createScaledBitmap(full, n, n, true)
+            if (scaled !== full && !full.isRecycled) full.recycle()
+            val pixels = IntArray(n * n)
+            scaled.getPixels(pixels, 0, n, 0, 0, n, n)
+            if (!scaled.isRecycled) scaled.recycle()
+            PixelVerifier.thumbFromArgb(pixels, n, n)
+        } catch (_: Throwable) {
+            try {
+                if (!full.isRecycled) full.recycle()
+            } catch (_: Throwable) {
+            }
+            null
+        }
+    }
+
+    /**
+     * 🖌️ v2.1.2 — إطار تشخيص رسم محفوظ: لقطة مصغّرة (أكبر بُعد ≤ [maxDim] — 360px افتراضيًا) بثلاث صور:
+     * ARGB (لإحصاء bbox داخل/خارج) + بايتات JPEG (للحفظ في `filesDir/run_debug/draw_<ts>_before|after.jpg`).
+     * تُستخدم لآخر 3 إيماءات رسم فقط — لنرى بعيننا هل ظهر خط على كانفس PENUP/Samsung Notes.
+     */
+    suspend fun captureDrawDebugFrame(
+        maxDim: Int = DrawDebugRecorder.MAX_DIM_PX,
+        jpegQuality: Int = DrawDebugRecorder.JPEG_QUALITY
+    ): DrawDebugRecorder.Frame? {
+        val full = captureSoftwareBitmap() ?: return null
+        return try {
+            val limit = maxDim.coerceIn(32, 720)
+            val scale = minOf(
+                limit.toFloat() / full.width.toFloat(),
+                limit.toFloat() / full.height.toFloat(),
+                1f
+            )
+            val w = (full.width * scale).toInt().coerceAtLeast(1)
+            val h = (full.height * scale).toInt().coerceAtLeast(1)
+            val scaled = if (w != full.width || h != full.height) {
+                Bitmap.createScaledBitmap(full, w, h, true).also {
+                    if (it !== full && !full.isRecycled) full.recycle()
+                }
+            } else full
+            val pixels = IntArray(w * h)
+            scaled.getPixels(pixels, 0, w, 0, 0, w, h)
+            val out = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, jpegQuality.coerceIn(25, 95), out)
+            if (!scaled.isRecycled) scaled.recycle()
+            DrawDebugRecorder.Frame(w, h, pixels, out.toByteArray())
+        } catch (e: Throwable) {
+            Log.w(TAG, "captureDrawDebugFrame failed", e)
+            try {
+                if (!full.isRecycled) full.recycle()
+            } catch (_: Throwable) {
+            }
+            null
+        }
+    }
 
     suspend fun captureRawScreenshotBase64(
         maxWidth: Int = 720,
         jpegQuality: Int = 78
     ): String? = captureScreenshotWithEpoch(maxWidth, jpegQuality, somSnapshot = null)?.base64
 
+    /**
+     * t_c367c780 — لقطة أثر كاملة الدقة فقط (بلا تحجيم/SoM) تُمرَّر لـ[onBitmap] (تأخذ نسختها وتحرّرها)،
+     * تُستخدم لخطوات لم تلتقط فيها الحلقة صورة للموديل (skipNextScreenshot / Vision OFF / zoom crop).
+     */
+    suspend fun captureTraceNativeFrame(onBitmap: (Bitmap) -> Unit): Boolean {
+        val bmp = captureSoftwareBitmap() ?: return false
+        return try {
+            onBitmap(bmp)
+            true
+        } catch (_: Throwable) {
+            false
+        } finally {
+            try {
+                if (!bmp.isRecycled) bmp.recycle()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     suspend fun captureScreenshotWithEpoch(
         maxWidth: Int = 540,
         jpegQuality: Int = 68,
-        somSnapshot: ScreenSnapshot? = null
+        somSnapshot: ScreenSnapshot? = null,
+        nativeFrameSink: ((Bitmap) -> Unit)? = null
     ): CapturedScreenshot? {
         val swBitmap = captureSoftwareBitmap() ?: return null
+        // t_c367c780: تمرير اللقطة الكاملة (native) لطالب الأثر (يأخذ نسخة قابلة للتعديل ويكتبها بالخلفية).
+        if (nativeFrameSink != null) {
+            try {
+                nativeFrameSink(swBitmap)
+            } catch (_: Throwable) {
+            }
+        }
         val gen = interactionGeneration
         val winGen = windowGeneration
         val ts = System.currentTimeMillis()

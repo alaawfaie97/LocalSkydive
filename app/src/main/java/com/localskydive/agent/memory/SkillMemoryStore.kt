@@ -19,7 +19,7 @@ data class LearnedSkill(
     val playbookHint: String = "",
     val usesCount: Int = 1,
     val taskType: String = "",          // e.g. "remove_friend" — lets the skill apply to a different list/names
-    val appPackage: String = "",        // app the path was proven in (e.g. com.snapchat.android)
+    val appPackage: String = "",        // app the path was proven in (e.g. com.example.notes)
     val generalizedPhrase: String = "", // command fingerprint without file paths / filenames / digits
     val successCount: Int = 1,
     val failureCount: Int = 0,
@@ -60,7 +60,6 @@ object SkillMemoryStore {
 
     /** App name keywords in a command -> canonical package (used to scope generalized playbook matches). */
     private val appKeywordMap: List<Pair<String, List<String>>> = listOf(
-        "com.snapchat.android" to listOf("سناب شات", "سنابشات", "سناب", "snapchat"),
         "com.whatsapp" to listOf("واتساب", "واتس", "whatsapp"),
         "com.instagram.android" to listOf("انستقرام", "انستغرام", "انستا", "instagram"),
         "com.zhiliaoapp.musically" to listOf("تيك توك", "تيكتوك", "tiktok"),
@@ -78,14 +77,14 @@ object SkillMemoryStore {
             "حذف صداقه", "احذف صداقه", "ازاله صداقه", "الغاء صداقه",
             "حذف الاصدقاء", "احذف الاصدقاء", "ازاله الاصدقاء", "شيل الاصدقاء", "شيل الاصدقا",
             "حذف الاصدقا", "احذف الاصدقا", "امسح الاصدقاء", "مسح الاصدقاء",
-            "remove friend", "remove friends", "remove a friend", "unfriend", "delete friend",
+            "remove friend", "remove friends", "remove a friend", "delete friend",
             "delete friends", "remove from friends"
         )
     )
 
     private val removalVerbTokens = listOf(
         "احذف", "حذف", "شيل", "نشيل", "ازاله", "ازيل", "امسح", "مسح", "الغاء", "الغي",
-        "remove", "delete", "unfriend"
+        "remove", "delete"
     )
     private val friendNounTokens = listOf("صديق", "اصدقاء", "صداقه", "صداق", "friend")
 
@@ -100,7 +99,6 @@ object SkillMemoryStore {
     private val generalStopWordsLite = generalStopWords.map { normalizeArabicLite(it) }.toSet()
 
     private val appAliasTokens = mapOf(
-        "سناب" to "snapchat", "سنابشات" to "snapchat", "snapchat" to "snapchat",
         "واتساب" to "whatsapp", "واتس" to "whatsapp", "whatsapp" to "whatsapp",
         "انستا" to "instagram", "انستقرام" to "instagram", "انستغرام" to "instagram",
         "instagram" to "instagram", "تيكتوك" to "tiktok", "تيك" to "tiktok", "tiktok" to "tiktok"

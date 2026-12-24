@@ -1,3 +1,7 @@
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -13,6 +17,8 @@ android {
         targetSdk = 34
         versionCode = 8
         versionName = "2.1.0"
+        val buildTime = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
+        buildConfigField("String", "BUILD_TIME", "\"$buildTime\"")
         ndk {
             abiFilters += "arm64-v8a"
         }
@@ -27,6 +33,7 @@ android {
 
     buildTypes {
         release {
+            isDebuggable = false
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -46,6 +53,8 @@ android {
 
     buildFeatures {
         viewBinding = true
+        buildConfig = true
+        aidl = true
     }
 
     testOptions {

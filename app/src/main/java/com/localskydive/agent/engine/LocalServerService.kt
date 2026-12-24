@@ -1,5 +1,7 @@
 package com.localskydive.agent.engine
 
+import com.localskydive.agent.R
+
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -37,7 +39,7 @@ class LocalServerService : Service() {
         val notification: Notification = NotificationCompat.Builder(this, channelId)
             .setContentTitle("LocalSkydive NPU Engine Running")
             .setContentText("llama-server running locally on 127.0.0.1:8080")
-            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setSmallIcon(R.drawable.ic_stat_skydive)
             .setOngoing(true)
             .build()
 

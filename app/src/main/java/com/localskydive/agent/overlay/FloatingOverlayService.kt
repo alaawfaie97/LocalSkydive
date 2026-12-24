@@ -176,7 +176,7 @@ class FloatingOverlayService : Service() {
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(title)
             .setContentText(statusText)
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setSmallIcon(R.drawable.ic_stat_skydive)
             .setContentIntent(openAppPending)
         if (isRunningNow || paused) {
             builder.addAction(

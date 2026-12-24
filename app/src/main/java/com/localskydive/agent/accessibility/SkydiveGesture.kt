@@ -104,6 +104,23 @@ class SkydiveGesture(
         return dispatchStrokeSuspend(StrokeDescription(pointPath(safeX, safeY), 0L, safeDuration))
     }
 
+    /**
+     * نقرة **بلا انتظار نتيجة** لكود غير معلّق يعمل على الخيط الرئيسي. ردّ dispatchGesture يصل على الخيط
+     * الرئيسي نفسه، فأي `runBlocking { tapAt(..) }` من هناك = deadlock دائم يجمّد التطبيق والجوال.
+     * تعيد true إذا قبل النظام الإيماءة.
+     */
+    fun tapNoWait(x: Float, y: Float, durationMs: Long = 55L): Boolean {
+        if (held != null) return false
+        val (safeX, safeY) = clampPoint(x, y)
+        val stroke = StrokeDescription(pointPath(safeX, safeY), 0L, durationMs.coerceIn(15L, 400L))
+        return try {
+            service.dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Gesture dispatch failed", e)
+            false
+        }
+    }
+
     suspend fun longPressAt(x: Float, y: Float, durationMs: Long = 650L): Boolean {
         val (safeX, safeY) = clampPoint(x, y)
         val safeDuration = durationMs.coerceIn(300L, 5000L)
@@ -113,7 +130,8 @@ class SkydiveGesture(
     suspend fun swipePath(
         points: List<Pair<Float, Float>>,
         durationMs: Long = 350L,
-        addAntiFlingSettle: Boolean = false
+        addAntiFlingSettle: Boolean = false,
+        startTimeMs: Long = 0L
     ): Boolean {
         if (points.size < 2) return false
         val clamped = points.map { clampPoint(it.first, it.second) }
@@ -130,12 +148,24 @@ class SkydiveGesture(
             }
         }
         val safeDuration = durationMs.coerceIn(60L, 5000L)
-        return dispatchStrokeSuspend(StrokeDescription(path, 0L, safeDuration))
+        // v2.1.2 — startTime > 0 يؤخّر بداية الضربة (مثلاً 120ms في المحاولة البديلة للرسم) فتهدأ أي حركة
+        // إغلاق/فتح لوحة قبل وصول الحبر للكانفس.
+        val safeStart = startTimeMs.coerceIn(0L, MAX_STROKE_START_DELAY_MS)
+        return dispatchStrokeSuspend(StrokeDescription(path, safeStart, safeDuration))
     }
 
-    /** Freedive Phase 5 — Continuous pen stroke (Cubic Bézier Path) on a drawing canvas. */
-    suspend fun inkStroke(path: Path, durationMs: Long): Boolean =
-        dispatchStrokeSuspend(StrokeDescription(path, 0L, durationMs.coerceIn(60L, 3000L)))
+    /**
+     * Freedive Phase 5 — ضربة قلم متصلة (Path منحنيات Cubic Bézier) على كانفس تطبيق رسم:
+     * نفس مسار [dispatchStrokeSuspend] (Path جاهز بإحداثيات مطلقة + مدة 60..3000ms).
+     */
+    suspend fun inkStroke(path: Path, durationMs: Long, startTimeMs: Long = 0L): Boolean =
+        dispatchStrokeSuspend(
+            StrokeDescription(
+                path,
+                startTimeMs.coerceIn(0L, MAX_STROKE_START_DELAY_MS),
+                durationMs.coerceIn(60L, 3000L)
+            )
+        )
 
     suspend fun dragBetween(
         fromX: Float,
@@ -162,13 +192,13 @@ class SkydiveGesture(
         return dragPhaseSuspend(id, "up", ex, ey, 16L)
     }
 
-    /** Outcome of element-to-element drag: Native Drag (API 32+), path fallback, or failure. */
+    /** نتيجة تنفيذ السحب: Native Drag (API 32+) أو مسار إصبع احتياطي أو فشل. */
     enum class DragMode { NATIVE, PATH, FAILED }
 
     /**
-     * Freedive Phase 1 — Drag element to element:
-     * - On API 32+: tries Native Drag first (ACTION_DRAG_START -> ACTION_DRAG_DROP).
-     * - Falls back to path drag when unsupported or either endpoint is editable/password.
+     * Freedive Phase 1 — سحب عنصر إلى عنصر:
+     * - على API 32+: يحاول Native Drag أولاً (`ACTION_DRAG_START` على المصدر ثم `ACTION_DRAG_DROP` على الهدف).
+     * - عند عدم دعم التطبيق للإجراءين، أو كان أحد الطرفين حقل تحرير/كلمة مرور → fallback لسحب بالمسار.
      */
     suspend fun dragElementToElement(
         from: UiElement,
@@ -238,6 +268,11 @@ class SkydiveGesture(
         }
     }
 
+    /**
+     * Native Drag (API 32+) عبر إجراءات إمكانية الوصول الرسمية:
+     * ACTION_DRAG_START (المصدر) → ACTION_DRAG_DROP (الهدف)، و ACTION_DRAG_CANCEL عند فشل الإفلات.
+     * لا ننفّذ الإجراء إلا إذا أعلنه التطبيق في actionList (تطبيقات لا تدعمه → fallback بالمسار).
+     */
     @RequiresApi(Build.VERSION_CODES.S_V2)
     private object NativeDragApi32 {
         private val ACTION_DRAG_START_ID = AccessibilityNodeInfo.AccessibilityAction.ACTION_DRAG_START.id
@@ -548,6 +583,9 @@ class SkydiveGesture(
     companion object {
         private const val TAG = "SkydiveGesture"
         const val DEFAULT_HOLD_LIMIT_MS = 12_000L
+        /** انتظار قصير بعد ACTION_DRAG_START ليُحدّث النظام أهداف الإفلات (ACTION_DRAG_DROP). */
         const val NATIVE_DRAG_SETTLE_MS = 180L
+        /** أقصى تأخير لبداية الضربة (startTime) — يُستخدم في المحاولة البديلة للرسم. */
+        const val MAX_STROKE_START_DELAY_MS = 2_000L
     }
 }

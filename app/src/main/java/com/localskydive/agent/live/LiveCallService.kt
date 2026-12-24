@@ -241,7 +241,7 @@ class LiveCallService : Service() {
         val builder = Notification.Builder(this, CHANNEL)
             .setContentTitle(title)
             .setContentText(text)
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setSmallIcon(R.drawable.ic_stat_skydive)
             .setContentIntent(openPending)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

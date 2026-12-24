@@ -103,7 +103,13 @@ data class ScreenSnapshot(
     val activeWindowCount: Int = 1,
     val windowsSummary: String = "",
     /** v2.1.0: WebView ظهر بلا أبناء (Chromium lazy) — يُستحق إعادة قراءة واحدة مؤجلة. */
-    val webViewNeedsRetry: Boolean = false
+    val webViewNeedsRetry: Boolean = false,
+    /**
+     * t_ccadccfb: أُزيلت من هذه اللقطة عناصر قائمة More options **الوهمية** (موجودة في شجرة a11y
+     * بينما الشاشة بروفايل بلا قائمة مفتوحة). تُستخدم في حارس النقر
+     * حتى لا ينقر الوكيل Done/Block/Report… نقرة عمياء بعد الإزالة.
+     */
+    val phantomMenuStripped: Boolean = false
 ) {
     val elementCount: Int
         get() = elements.size

@@ -666,6 +666,71 @@ object ScreenVerifier {
         )
     }
 
+    /** Delay before allowing a single retry on the same tap after an Anti-Loop block. */
+    const val ANTI_LOOP_RETRY_AFTER_MS = 1000L
+    /** Consecutive Anti-Loop blocks on the same tap before stopping the run cleanly. */
+    const val ANTI_LOOP_MAX_BLOCKS = 3
+
+    /** Decision returned by [evaluateRepeatTap] (pure and JVM-testable). */
+    data class RepeatTapDecision(
+        val block: Boolean,
+        val grantRetry: Boolean,
+        val streakAfter: Int,
+        val stopRun: Boolean,
+        val historyHint: String,
+        val logLine: String,
+        val blockReason: String
+    )
+
+    /**
+     * Anti-Loop guard for repeating the same tap on an unchanged screen:
+     *  - First block: denies the tap and suggests trying another element or raw tap with reason.
+     *  - After ~1s: grants one retry in case the prior no-effect verdict was a delayed tree update.
+     *  - After [maxBlocks] consecutive blocks: sets [RepeatTapDecision.stopRun] to stop cleanly.
+     */
+    fun evaluateRepeatTap(
+        tapKey: String,
+        recentContains: Boolean,
+        repeatOnUnchangedScreen: Int,
+        actionVerificationEnabled: Boolean,
+        targetDesc: String = "",
+        blockedKey: String = "",
+        blockedAtMs: Long = 0L,
+        blockStreak: Int = 0,
+        retryGrantedForSameKey: Boolean = false,
+        nowMs: Long = 0L,
+        retryAfterMs: Long = ANTI_LOOP_RETRY_AFTER_MS,
+        maxBlocks: Int = ANTI_LOOP_MAX_BLOCKS
+    ): RepeatTapDecision {
+        val candidate = recentContains && (!actionVerificationEnabled || repeatOnUnchangedScreen >= 1)
+        if (!candidate) {
+            return RepeatTapDecision(false, false, 0, false, "", "", "")
+        }
+        val desc = targetDesc.ifBlank { tapKey }
+        val sameKey = blockedKey == tapKey
+        if (sameKey && !retryGrantedForSameKey && nowMs - blockedAtMs >= retryAfterMs) {
+            return RepeatTapDecision(
+                block = false,
+                grantRetry = true,
+                streakAfter = 0,
+                stopRun = false,
+                historyHint = "🔁 [Anti-Loop] Allowing one retry after ~${retryAfterMs / 1000}s for ($desc).",
+                logLine = "🔁 [Anti-Loop] Retry granted after ${retryAfterMs}ms for ($desc)",
+                blockReason = ""
+            )
+        }
+        val streak = (if (sameKey) blockStreak else 0) + 1
+        val stop = streak >= maxBlocks
+        val reason = "anti_loop: repeat tap on unchanged screen ($desc) — blocked $streak/$maxBlocks"
+        val hint = "BLOCKED repeat tap on $desc ($streak/$maxBlocks): choose a DIFFERENT element, tap(raw) naming the visible control in reason, or back/scroll."
+        val log = if (stop) {
+            "🔄 [Anti-Loop] Blocked repeat tap on $desc ($streak/$maxBlocks) — stopping cleanly"
+        } else {
+            "🔄 [Anti-Loop] Blocked repeat tap on $desc ($streak/$maxBlocks)"
+        }
+        return RepeatTapDecision(true, false, streak, stop, hint, log, reason)
+    }
+
     /**
      * Scans the screen for a crowded zone containing many tiny/unlabeled interactive icons
      * where an adaptive zoom-crop helps the VLM read tiny icons accurately.

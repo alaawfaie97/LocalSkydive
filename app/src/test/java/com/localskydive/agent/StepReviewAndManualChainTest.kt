@@ -9,10 +9,13 @@ import com.localskydive.agent.engine.ManualCommandParser
 import com.localskydive.agent.engine.ManualSafetyGate
 import com.localskydive.agent.engine.ManualStep
 import com.localskydive.agent.engine.ManualStepKind
+import com.localskydive.agent.engine.ScreenVerifier
+import com.localskydive.agent.engine.StepReviewFreshness
 import com.localskydive.agent.engine.StepReviewInvalidation
 import com.localskydive.agent.engine.StepReviewMode
 import com.localskydive.agent.engine.StepReviewPolicy
 import com.localskydive.agent.engine.VlmAction
+import com.localskydive.agent.engine.versionDiagnosticLine
 import com.localskydive.agent.overlay.StepReviewOverlay
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -24,9 +27,12 @@ import org.junit.Test
 /**
  * Freedive Phase 3 — اختبارات:
  *  1) متحكّم الإيقاف المؤقت (Pause/Resume): انتقالات الحالة + الحقبة (epoch) + التصفير.
- *  2) سياسة مراجعة الخطوة: QUICK (تعديلات/كتابة/سحب/ضغط مطوّل فقط) · STRICT (كل خطوة تفاعلية) · المعلوماتية بلا مراجعة.
- *  3) إبطال «سماح مرة واحدة» تلقائياً: انتهاء 25 ثانية · تغيّر النافذة/التطبيق · اختفاء العنصر · تحرّكه (>8px) ·
+ *  2) سياسة مراجعة الخطوة: OFF (بدون مراجعة · الافتراضي — صفر مراجعة) · QUICK («سريع»: تعديلات/كتابة/سحب/ضغط مطوّل فقط) · STRICT (كل خطوة تفاعلية) · المعلوماتية بلا مراجعة.
+ *  3) إبطال «سماح مرة واحدة» تلقائياً: انتهاء 25 ثانية · تغيّر النافذة/التطبيق · اختفاء العنصر ·
  *     بقاؤه بلا تحرّك (<=8px) لا يُبطل.
+ *  3ب) انتظار القرار: تحرّك العنصر نفسه (نفس التسمية/النافذة) يُعيد المعايرة بلا إبطال (معايرة مستمرة) ·
+ *     الاختفاء/تغيّر النافذة يُبطل · عند الموافقة بعد حركة يُنفَّذ مرة واحدة على الموضع الجديد ·
+ *     الغموض (أكثر من عنصر بنفس التسمية) → RETRY بلا توقف صامت · سطر النسخة/وقت البناء/الوضع التشخيصي.
  *  4) الأوصاف العربية + تنظيف النص (محارف تحكم/اتجاه + الطول).
  *  5) محوّل الأوامر اليدوية: عربي/إنجليزي (اضغط/اكتب/مرر للأسفل حتى/أشر إلى) + سلاسل حتى 6 خطوات بـ«ثم/->/→»
  *     + عدم التقسيم داخل التنصيص + رفض المدخلات غير الصالحة + توقّف السلسلة عند تغيّر التطبيق/النافذة.
@@ -104,15 +110,63 @@ class StepReviewAndManualChainTest {
 
     @Test
     fun stepReviewMode_normalization() {
-        assertEquals(StepReviewMode.QUICK, StepReviewPolicy.normalizeMode(null))
-        assertEquals(StepReviewMode.QUICK, StepReviewPolicy.normalizeMode(""))
+        // الافتراضي الجديد: بدون مراجعة (OFF) — أي قيمة فارغة/غير معروفة تعود OFF
+        assertEquals(StepReviewMode.OFF, StepReviewPolicy.normalizeMode(null))
+        assertEquals(StepReviewMode.OFF, StepReviewPolicy.normalizeMode(""))
+        assertEquals(StepReviewMode.OFF, StepReviewPolicy.normalizeMode("garbage"))
+        assertEquals(StepReviewMode.OFF, StepReviewPolicy.normalizeMode("off"))
+        assertEquals(StepReviewMode.OFF, StepReviewPolicy.normalizeMode(" OFF "))
+        // «سريع» قيمة صريحة تُحفظ وتُقرأ كما هي (بعد الترحيل)
         assertEquals(StepReviewMode.QUICK, StepReviewPolicy.normalizeMode("quick"))
-        assertEquals(StepReviewMode.QUICK, StepReviewPolicy.normalizeMode("garbage"))
+        assertEquals(StepReviewMode.QUICK, StepReviewPolicy.normalizeMode(" Quick "))
         assertEquals(StepReviewMode.STRICT, StepReviewPolicy.normalizeMode("STRICT"))
         assertEquals(StepReviewMode.STRICT, StepReviewPolicy.normalizeMode(" strict "))
         assertTrue(StepReviewPolicy.isStrict("strict"))
         assertFalse(StepReviewPolicy.isStrict("quick"))
+        assertFalse(StepReviewPolicy.isStrict("off"))
+        assertFalse(StepReviewPolicy.isStrict(""))
         assertFalse(StepReviewPolicy.isStrict(null))
+        // معرّفات الوضع الثابتة
+        assertEquals("off", StepReviewMode.OFF.id)
+        assertEquals("quick", StepReviewMode.QUICK.id)
+        assertEquals("strict", StepReviewMode.STRICT.id)
+    }
+
+    @Test
+    fun stepReview_legacyMigrationMapsOldOffToNoReviewAndKeepsStrict() {
+        // الإصدار السابق: "strict" = المفتاح مفعّل · "quick" = المفتاح مطفأ (القيمة الافتراضية)
+        assertEquals(StepReviewMode.STRICT, StepReviewPolicy.migrateLegacyMode("strict"))
+        assertEquals(StepReviewMode.STRICT, StepReviewPolicy.migrateLegacyMode(" STRICT "))
+        assertEquals(StepReviewMode.OFF, StepReviewPolicy.migrateLegacyMode("quick"))
+        assertEquals(StepReviewMode.OFF, StepReviewPolicy.migrateLegacyMode(null))
+        assertEquals(StepReviewMode.OFF, StepReviewPolicy.migrateLegacyMode(""))
+        assertEquals(StepReviewMode.OFF, StepReviewPolicy.migrateLegacyMode("garbage"))
+        // بعد الترحيل: OFF هي الافتراضي ولا تُراجع شيئاً، وSTRICT يبقى كما هو
+        assertEquals(StepReviewMode.OFF, StepReviewPolicy.normalizeMode(StepReviewPolicy.migrateLegacyMode("quick").id))
+        assertEquals(StepReviewMode.STRICT, StepReviewPolicy.normalizeMode(StepReviewPolicy.migrateLegacyMode("strict").id))
+    }
+
+    @Test
+    fun stepReview_offModeNeverReviewsAnyStep() {
+        val off = StepReviewMode.OFF
+        for (kind in listOf(
+            "tap_element", "tap", "long_press", "drag", "draw_path", "draw_paths", "draw_shape",
+            "type", "press_key", "scroll", "scroll_to_text", "back", "home",
+            "find_element", "zoom_inspect", "annotate", "announce", "point_to_element", ""
+        )) {
+            assertFalse("OFF must NOT review $kind", StepReviewPolicy.requiresReview(off, kind))
+        }
+        // مفاتيح التعديل في press_key (backspace/delete/clear) أيضاً بلا مراجعة في OFF
+        for (key in listOf("Backspace", "delete", "del", "clear", "enter")) {
+            assertFalse("OFF must NOT review press_key($key)", StepReviewPolicy.requiresReview(off, "press_key", key))
+        }
+        // مسار إزالة صديق سناب: كتابة في خانة البحث + ضغط مطوّل على صف النتيجة → بلا مراجعة
+        assertFalse(StepReviewPolicy.requiresReview(off, StepReviewPolicy.kindOf(VlmAction.Type("اسم الصديق", "بحث الأصدقاء"))))
+        assertFalse(StepReviewPolicy.requiresReview(off, StepReviewPolicy.kindOf(VlmAction.LongPress(index = 5, label = "صديق"))))
+        assertFalse(StepReviewPolicy.requiresReview(off, StepReviewPolicy.kindOf(VlmAction.Drag(1f, 2f, 3f, 4f))))
+        assertFalse(StepReviewPolicy.requiresReview(off, StepReviewPolicy.kindOf(VlmAction.PressKey("backspace"))))
+        assertFalse(StepReviewPolicy.requiresReview(off, StepReviewPolicy.kindOf(VlmAction.Tap(10f, 20f, "10,20", "r", "زر"))))
+        assertFalse(StepReviewPolicy.requiresReview(off, StepReviewPolicy.kindOf(VlmAction.TapElement(1, "r", "بحث"))))
     }
 
     @Test
@@ -168,6 +222,9 @@ class StepReviewAndManualChainTest {
         assertEquals("long_press", StepReviewPolicy.kindOf(VlmAction.LongPress(index = 5)))
         assertEquals(5, StepReviewPolicy.targetIndexOf(VlmAction.LongPress(index = 5)))
         assertEquals("drag", StepReviewPolicy.kindOf(VlmAction.Drag(1f, 2f, 3f, 4f)))
+        assertEquals("draw_path", StepReviewPolicy.kindOf(VlmAction.DrawPath(listOf(1f to 1f, 2f to 2f))))
+        assertEquals("draw_paths", StepReviewPolicy.kindOf(VlmAction.DrawPaths(listOf(listOf(1f to 1f, 2f to 2f)))))
+        assertEquals("draw_shape", StepReviewPolicy.kindOf(VlmAction.DrawShape("star", listOf(listOf(1f to 1f, 2f to 2f)))))
         assertEquals("type", StepReviewPolicy.kindOf(VlmAction.Type("hello", "r")))
         assertEquals("hello", StepReviewPolicy.detailOf(VlmAction.Type("hello", "r")))
         assertEquals(-1, StepReviewPolicy.targetIndexOf(VlmAction.Type("hello", "r")))
@@ -573,5 +630,365 @@ class StepReviewAndManualChainTest {
         assertNotNull(ManualSafetyGate.blockedReason(clean, typeStep, safetyEnabled = true, targetLabel = "ادفع الآن"))
         val scrollStep = ManualStep(ManualStepKind.SCROLL_UNTIL, label = "تحويل مالي", direction = "down")
         assertNotNull(ManualSafetyGate.blockedReason(clean, scrollStep, safetyEnabled = true))
+    }
+
+    // ===== (9) انتظار قرار المستخدم: إعادة المعايرة عند تحرّك العنصر + الطزاجة عند الموافقة =====
+
+    @Test
+    fun stepReviewPollWait_elementMoves_rebaselinesWithoutInvalidation() {
+        val label = "ريم علي"
+        val original = el(5, label, 100, 700, 900, 820)
+        val snap = ScreenSnapshot("com.example.notes", 1080, 2400, listOf(original), windowGeneration = 12L)
+        var target = StepReviewPolicy.buildTarget(snap.packageName, snap.windowGeneration, original, label)
+
+        // بعد إخفاء الكيبورد تتزحزح القائمة: العنصر نفسه (نفس التسمية/النافذة) في موضع جديد → لا إبطال + حدود جديدة
+        val movedSnap = snap.copy(elements = listOf(el(9, label, 100, 420, 900, 540)))
+        val first = StepReviewPolicy.pollDuringWait(target, movedSnap, 5)
+        assertEquals(StepReviewInvalidation.NONE, first.invalidation)
+        assertTrue(first.moved)
+        assertNotNull(first.rebasedTarget)
+        target = first.rebasedTarget!!
+        assertEquals(420, target.top)
+        assertEquals(540, target.bottom)
+
+        // دورة تالية على نفس الموضع الجديد → ثابتة (لا إبطال ولا حركة)
+        val second = StepReviewPolicy.pollDuringWait(target, movedSnap, 5)
+        assertEquals(StepReviewInvalidation.NONE, second.invalidation)
+        assertFalse(second.moved)
+        assertEquals(420, second.rebasedTarget!!.top)
+
+        // حركة أخرى → إعادة معايرة مستمرة بلا إبطال (المعايرة ليست إلغاء)
+        val movedAgain = snap.copy(elements = listOf(el(2, label, 100, 900, 900, 1020)))
+        val third = StepReviewPolicy.pollDuringWait(target, movedAgain, 5)
+        assertEquals(StepReviewInvalidation.NONE, third.invalidation)
+        assertTrue(third.moved)
+        assertEquals(900, third.rebasedTarget!!.top)
+
+        // الفهرس القديم لم يعد يشير للعنصر (تغيّر ترتيب الصفوف) → يُحلّ بالتسمية نفسها بلا إبطال
+        val shifted = snap.copy(
+            elements = listOf(
+                el(5, "شخص آخر", 100, 100, 900, 220),
+                el(2, label, 100, 900, 900, 1020)
+            )
+        )
+        val fourth = StepReviewPolicy.pollDuringWait(target, shifted, 5)
+        assertEquals(StepReviewInvalidation.NONE, fourth.invalidation)
+        assertEquals(900, fourth.rebasedTarget!!.top)
+    }
+
+    @Test
+    fun stepReviewPollWait_goneOrWindowChanged_invalidates() {
+        val label = "ريم علي"
+        val original = el(5, label, 100, 700, 900, 820)
+        val snap = ScreenSnapshot("com.example.notes", 1080, 2400, listOf(original), windowGeneration = 12L)
+        val target = StepReviewPolicy.buildTarget(snap.packageName, snap.windowGeneration, original, label)
+
+        // اختفاء العنصر → ELEMENT_GONE (الإبطال التلقائي يبقى للاختفاء)
+        val gone = snap.copy(elements = listOf(el(1, "ريري جعافره", 100, 700, 900, 820)))
+        val goneUpdate = StepReviewPolicy.pollDuringWait(target, gone, 5)
+        assertEquals(StepReviewInvalidation.ELEMENT_GONE, goneUpdate.invalidation)
+        assertNull(goneUpdate.rebasedTarget)
+
+        // تغيّر جيل النافذة → WINDOW_CHANGED
+        val winChanged = snap.copy(windowGeneration = 13L)
+        assertEquals(
+            StepReviewInvalidation.WINDOW_CHANGED,
+            StepReviewPolicy.pollDuringWait(target, winChanged, 5).invalidation
+        )
+
+        // تغيّر التطبيق → WINDOW_CHANGED
+        val pkgChanged = snap.copy(packageName = "com.other.app")
+        assertEquals(
+            StepReviewInvalidation.WINDOW_CHANGED,
+            StepReviewPolicy.pollDuringWait(target, pkgChanged, 5).invalidation
+        )
+    }
+
+    @Test
+    fun stepReviewApproval_afterMove_executesOnceOnNewPosition() {
+        val label = "ريم علي"
+        val original = el(5, label, 100, 700, 900, 820)
+        val snap = ScreenSnapshot("com.example.notes", 1080, 2400, listOf(original), windowGeneration = 12L)
+        val target = StepReviewPolicy.buildTarget(snap.packageName, snap.windowGeneration, original, label)
+
+        // المستخدم وافق بعد أن تحرّك العنصر: فحص الطزاجة = MOVED (ليس إلغاء) → تنفيذ واحد على الموضع الجديد
+        val fresh = snap.copy(elements = listOf(el(9, label, 100, 420, 900, 540)))
+        val check = StepReviewPolicy.checkFreshness(target, fresh, 5)
+        assertEquals(StepReviewFreshness.MOVED, check.verdict)
+        assertTrue(check.allowsExecution)
+        val movedCurrent = check.current!!
+        assertEquals(420, movedCurrent.top)
+        assertEquals(540, movedCurrent.bottom)
+        // مسار التنفيذ نفسه يعيد حلّ العنصر من اللقطة الطازجة → الموضع الجديد
+        val resolved = StepReviewPolicy.findCurrentTarget(target, fresh, 5)!!
+        assertEquals(420, resolved.top)
+        assertEquals(540, resolved.bottom)
+        // بعد إعادة المعايرة: فحص على الهدف المضبوط = FRESH (تنفيذ واحد بلا حلقة إبطال)
+        val after = StepReviewPolicy.checkFreshness(movedCurrent, fresh, 5)
+        assertEquals(StepReviewFreshness.FRESH, after.verdict)
+        assertTrue(after.allowsExecution)
+        assertTrue(StepReviewPolicy.freshnessMessage(StepReviewFreshness.MOVED).isNotBlank())
+    }
+
+    @Test
+    fun stepReviewApproval_goneWindowChangedOrAmbiguous_retriesInsteadOfSilentStop() {
+        val label = "ريم علي"
+        val original = el(5, label, 100, 700, 900, 820)
+        val snap = ScreenSnapshot("com.example.notes", 1080, 2400, listOf(original), windowGeneration = 12L)
+        val target = StepReviewPolicy.buildTarget(snap.packageName, snap.windowGeneration, original, label)
+
+        // اختفاء → ELEMENT_GONE → لا تنفيذ (RETRY)
+        val gone = snap.copy(elements = listOf(el(1, "ريري جعافره", 100, 700, 900, 820)))
+        val goneCheck = StepReviewPolicy.checkFreshness(target, gone, 5)
+        assertEquals(StepReviewFreshness.ELEMENT_GONE, goneCheck.verdict)
+        assertFalse(goneCheck.allowsExecution)
+        assertNull(goneCheck.current)
+
+        // تغيّر النافذة/التطبيق → WINDOW_CHANGED → لا تنفيذ (RETRY)
+        val winCheck = StepReviewPolicy.checkFreshness(target, snap.copy(windowGeneration = 13L), 5)
+        assertEquals(StepReviewFreshness.WINDOW_CHANGED, winCheck.verdict)
+        assertFalse(winCheck.allowsExecution)
+        val pkgCheck = StepReviewPolicy.checkFreshness(target, snap.copy(packageName = "com.other.app"), 5)
+        assertEquals(StepReviewFreshness.WINDOW_CHANGED, pkgCheck.verdict)
+        assertFalse(pkgCheck.allowsExecution)
+
+        // أكثر من عنصر بنفس التسمية في موضعين مختلفين بلا فهرس صالح → AMBIGUOUS → لا تنفيذ (RETRY بلا توقف صامت)
+        val ambiguous = snap.copy(
+            elements = listOf(
+                el(2, label, 100, 420, 900, 540),
+                el(7, label, 100, 900, 900, 1020)
+            )
+        )
+        val ambCheck = StepReviewPolicy.checkFreshness(target, ambiguous, 5)
+        assertEquals(StepReviewFreshness.AMBIGUOUS, ambCheck.verdict)
+        assertFalse(ambCheck.allowsExecution)
+        assertTrue(StepReviewPolicy.freshnessMessage(StepReviewFreshness.AMBIGUOUS).isNotBlank())
+
+        // فهرس صالح يشير لواحد منهم → حسم (ليس غموضاً)
+        val indexResolved = StepReviewPolicy.checkFreshness(target, ambiguous, 7)
+        assertTrue(indexResolved.allowsExecution)
+        assertEquals(900, indexResolved.current!!.top)
+
+        // صف + نصّه بنفس الحدود (نفس المركز) = عنصر واحد وليس غموضاً
+        val rowAndText = snap.copy(
+            elements = listOf(
+                el(2, label, 100, 420, 900, 540),
+                el(3, label, 100, 420, 900, 540)
+            )
+        )
+        val dupCheck = StepReviewPolicy.checkFreshness(target, rowAndText, -1)
+        assertEquals(StepReviewFreshness.MOVED, dupCheck.verdict)
+        assertTrue(dupCheck.allowsExecution)
+    }
+
+    @Test
+    fun stepReviewApproval_freshElementAndUnlabeledFieldStayExecutable() {
+        // عنصر ثابت → FRESH → تنفيذ
+        val original = el(5, "بحث", 100, 700, 900, 820)
+        val snap = ScreenSnapshot("com.example", 1080, 2400, listOf(original), windowGeneration = 3L)
+        val target = StepReviewPolicy.buildTarget(snap.packageName, snap.windowGeneration, original, "بحث")
+        val freshCheck = StepReviewPolicy.checkFreshness(target, snap, 5)
+        assertEquals(StepReviewFreshness.FRESH, freshCheck.verdict)
+        assertTrue(freshCheck.allowsExecution)
+
+        // حقل قابل للتحرير بلا تسمية/وصف (حدود بلا label): لا إبطال زائف ولا غموض
+        val bareField = el(0, "", 0, 300, 900, 420, editable = true, focused = true)
+        val bareSnap = ScreenSnapshot("com.example", 1080, 2400, listOf(bareField), windowGeneration = 3L)
+        val bareTarget = StepReviewPolicy.buildTarget(bareSnap.packageName, bareSnap.windowGeneration, bareField, "")
+        assertTrue(bareTarget.hasBounds)
+        assertEquals(StepReviewInvalidation.NONE, StepReviewPolicy.pollDuringWait(bareTarget, bareSnap, -1).invalidation)
+        assertEquals(StepReviewFreshness.FRESH, StepReviewPolicy.checkFreshness(bareTarget, bareSnap, -1).verdict)
+    }
+
+    @Test
+    fun versionDiagnosticLine_includesVersionBuildTimeAndReviewMode() {
+        val line = versionDiagnosticLine("2.1.0", 8, "2026-12-20 14:30", StepReviewMode.OFF)
+        assertTrue(line.contains("v2.1.0"))
+        assertTrue(line.contains("build 8"))
+        assertTrue(line.contains("2026-12-20 14:30"))
+        assertTrue(line.contains("OFF"))
+        assertTrue(versionDiagnosticLine("2.1.0", 8, "2026-12-20 14:30", StepReviewMode.QUICK).contains("QUICK"))
+        assertTrue(versionDiagnosticLine("2.1.0", 8, "2026-12-20 14:30", StepReviewMode.STRICT).contains("STRICT"))
+    }
+
+    // ===== (10) إعادة توجيه الإجراء إلى العنصر/الإحداثيات الجديدة بعد StepReviewFreshness.MOVED =====
+
+    /** يحوّل لقطة الشاشة إلى SnapshotView لاختبار حلّ الهدف الفعلي في ScreenVerifier (نقي بلا أندرويد). */
+    private fun verifierViewOf(s: ScreenSnapshot): ScreenVerifier.SnapshotView =
+        ScreenVerifier.SnapshotView(
+            packageName = s.packageName,
+            screenWidth = s.screenWidth,
+            screenHeight = s.screenHeight,
+            elements = s.elements.map { e ->
+                val b = e.effectiveBounds
+                ScreenVerifier.ElementView(
+                    index = e.index,
+                    label = e.displayLabel,
+                    bounds = ScreenVerifier.BoundsBox(b.left, b.top, b.right, b.bottom),
+                    clickable = e.clickable,
+                    editable = e.editable,
+                    isPassword = e.isPassword
+                )
+            },
+            generation = s.windowGeneration
+        )
+
+    @Test
+    fun stepReviewRetarget_movedIndex_updatesLongPressAndTapElement() {
+        val label = "ريم علي"
+        val original = el(5, label, 100, 700, 900, 820)
+        val snap = ScreenSnapshot("com.example.notes", 1080, 2400, listOf(original), windowGeneration = 12L)
+        val target = StepReviewPolicy.buildTarget(snap.packageName, snap.windowGeneration, original, label)
+
+        // الحالة (1): العنصر نفسه انتقل إلى الفهرس 9 فقط (index=5, label="" في الإجراء)
+        val movedOnly = snap.copy(elements = listOf(el(9, label, 100, 420, 900, 540)))
+        val checkA = StepReviewPolicy.checkFreshness(target, movedOnly, 5)
+        assertEquals(StepReviewFreshness.MOVED, checkA.verdict)
+        assertEquals(9, checkA.resolvedIndex)
+
+        val lpA = StepReviewPolicy.retargetActionAfterReview(
+            VlmAction.LongPress(index = 5, label = "", durationMs = 700L, reason = "افتح خيارات الصديق"), checkA
+        ) as VlmAction.LongPress
+        assertEquals(9, lpA.index)
+        assertEquals(label, lpA.label)
+        assertEquals("افتح خيارات الصديق", lpA.reason)
+        assertEquals(700L, lpA.durationMs)
+        val movedView = verifierViewOf(movedOnly)
+        val lpHit = ScreenVerifier.resolveTarget(movedView, index = lpA.index, label = lpA.label.ifBlank { null })!!
+        assertEquals(label, lpHit.element.effectiveLabel)
+
+        val tapElA = StepReviewPolicy.retargetActionAfterReview(
+            VlmAction.TapElement(index = 5, label = "", reason = "اضغط الصديق"), checkA
+        ) as VlmAction.TapElement
+        assertEquals(9, tapElA.index)
+        assertEquals(label, tapElA.label)
+        assertEquals("اضغط الصديق", tapElA.reason)
+
+        // الحالة (2): الفهرس 5 صار «شخص آخر» والفهرس 9 صار «ريم علي» في موضع جديد
+        val shifted = snap.copy(
+            elements = listOf(
+                el(5, "شخص آخر", 100, 700, 900, 820),
+                el(9, label, 100, 420, 900, 540)
+            )
+        )
+        val checkB = StepReviewPolicy.checkFreshness(target, shifted, 5)
+        assertEquals(StepReviewFreshness.MOVED, checkB.verdict)
+        assertEquals(9, checkB.resolvedIndex)
+        assertEquals(420, checkB.current!!.top)
+        assertEquals(540, checkB.current!!.bottom)
+
+        // بدون إعادة التوجيه: resolveTarget(index=5, label=null) يطابق الصف الخطأ («شخص آخر») — سبب العيب #1
+        val shiftedView = verifierViewOf(shifted)
+        val stale = ScreenVerifier.resolveTarget(shiftedView, index = 5, label = null)!!
+        assertEquals("شخص آخر", stale.element.effectiveLabel)
+        assertEquals(5, stale.element.index)
+
+        val lpB = StepReviewPolicy.retargetActionAfterReview(
+            VlmAction.LongPress(index = 5, label = "", reason = "افتح خيارات الصديق"), checkB
+        ) as VlmAction.LongPress
+        assertEquals(9, lpB.index)
+        assertEquals(label, lpB.label)
+        val lpHitB = ScreenVerifier.resolveTarget(shiftedView, index = lpB.index, label = lpB.label.ifBlank { null })!!
+        assertEquals(label, lpHitB.element.effectiveLabel)
+        assertEquals(9, lpHitB.element.index)
+
+        val tapElB = StepReviewPolicy.retargetActionAfterReview(
+            VlmAction.TapElement(index = 5, label = "", reason = "افتح ملف الصديق"), checkB
+        ) as VlmAction.TapElement
+        assertEquals(9, tapElB.index)
+        assertEquals(label, tapElB.label)
+        val tapHitB = ScreenVerifier.resolveTarget(shiftedView, index = tapElB.index, label = tapElB.label.ifBlank { null })!!
+        assertEquals(label, tapHitB.element.effectiveLabel)
+
+        // تسمية موجودة أصلاً لا تُستبدل
+        val labeled = StepReviewPolicy.retargetActionAfterReview(
+            VlmAction.TapElement(index = 5, label = "ريم علي", reason = "r"), checkB
+        ) as VlmAction.TapElement
+        assertEquals(9, labeled.index)
+        assertEquals("ريم علي", labeled.label)
+    }
+
+    @Test
+    fun stepReviewRetarget_rawCoordinates_followMovedBounds() {
+        val label = "ريم علي"
+        val original = el(5, label, 100, 700, 900, 820) // المركز (500, 760)
+        val snap = ScreenSnapshot("com.example.notes", 1080, 2400, listOf(original), windowGeneration = 12L)
+        val target = StepReviewPolicy.buildTarget(snap.packageName, snap.windowGeneration, original, label)
+
+        // العنصر انتقل إلى حدود (100,420)-(900,540) → المركز الجديد (500, 480)
+        val fresh = snap.copy(elements = listOf(el(9, label, 100, 420, 900, 540)))
+        val check = StepReviewPolicy.checkFreshness(target, fresh, -1)
+        assertEquals(StepReviewFreshness.MOVED, check.verdict)
+        assertEquals(9, check.resolvedIndex)
+        assertTrue(check.current!!.hasBounds)
+
+        val tap = StepReviewPolicy.retargetActionAfterReview(
+            VlmAction.Tap(x = 480f, y = 750f, rawCoord = "480,750", reason = "افتح المحادثة"), check
+        ) as VlmAction.Tap
+        assertEquals(500f, tap.x)
+        assertEquals(480f, tap.y)
+        assertEquals("480,750", tap.rawCoord)
+        assertEquals("افتح المحادثة", tap.reason)
+
+        val lp = StepReviewPolicy.retargetActionAfterReview(
+            VlmAction.LongPress(x = 480f, y = 750f, rawCoord = "480,750", durationMs = 800L, reason = "خيارات"), check
+        ) as VlmAction.LongPress
+        assertEquals(500f, lp.x)
+        assertEquals(480f, lp.y)
+        assertEquals(800L, lp.durationMs)
+        assertEquals("خيارات", lp.reason)
+
+        // LongPress موجّه بفهرس (index=9 نفسه) → يثبت على الفهرس الجديد ويملأ التسمية الفارغة
+        val lpIndex = StepReviewPolicy.retargetActionAfterReview(
+            VlmAction.LongPress(index = 9, label = "", reason = "خيارات"), check
+        ) as VlmAction.LongPress
+        assertEquals(9, lpIndex.index)
+        assertEquals(label, lpIndex.label)
+    }
+
+    @Test
+    fun stepReviewRetarget_nonMovedOrUnusable_leavesActionUntouched() {
+        val label = "ريم علي"
+        val original = el(5, label, 100, 700, 900, 820)
+        val snap = ScreenSnapshot("com.example.notes", 1080, 2400, listOf(original), windowGeneration = 12L)
+        val target = StepReviewPolicy.buildTarget(snap.packageName, snap.windowGeneration, original, label)
+
+        // بلا حركة (FRESH): لا إعادة توجيه — حتى الإحداثيات الخام تبقى كما أعطاها النموذج (480,750 لا المركز 500,760)
+        val freshCheck = StepReviewPolicy.checkFreshness(target, snap, 5)
+        assertEquals(StepReviewFreshness.FRESH, freshCheck.verdict)
+        assertEquals(5, freshCheck.resolvedIndex)
+        val tap = VlmAction.Tap(x = 480f, y = 750f, rawCoord = "480,750", reason = "r")
+        val lp = VlmAction.LongPress(index = 5, label = "", reason = "r")
+        val tapEl = VlmAction.TapElement(index = 5, label = "", reason = "r")
+        assertEquals(tap, StepReviewPolicy.retargetActionAfterReview(tap, freshCheck))
+        assertEquals(lp, StepReviewPolicy.retargetActionAfterReview(lp, freshCheck))
+        assertEquals(tapEl, StepReviewPolicy.retargetActionAfterReview(tapEl, freshCheck))
+
+        // اختفاء العنصر (ELEMENT_GONE) → لا إعادة توجيه
+        val gone = snap.copy(elements = listOf(el(1, "ريري جعافره", 100, 700, 900, 820)))
+        val goneCheck = StepReviewPolicy.checkFreshness(target, gone, 5)
+        assertEquals(StepReviewFreshness.ELEMENT_GONE, goneCheck.verdict)
+        assertEquals(-1, goneCheck.resolvedIndex)
+        assertEquals(lp, StepReviewPolicy.retargetActionAfterReview(lp, goneCheck))
+        assertEquals(tap, StepReviewPolicy.retargetActionAfterReview(tap, goneCheck))
+
+        // غموض (AMBIGUOUS) → لا إعادة توجيه
+        val ambiguous = snap.copy(
+            elements = listOf(
+                el(2, label, 100, 420, 900, 540),
+                el(7, label, 100, 900, 900, 1020)
+            )
+        )
+        val ambCheck = StepReviewPolicy.checkFreshness(target, ambiguous, 5)
+        assertEquals(StepReviewFreshness.AMBIGUOUS, ambCheck.verdict)
+        assertEquals(-1, ambCheck.resolvedIndex)
+        assertEquals(lp, StepReviewPolicy.retargetActionAfterReview(lp, ambCheck))
+
+        // عند MOVED: الإجراءات غير الموجّهة (كتابة/تمرير) لا تتغيّر
+        val moved = snap.copy(elements = listOf(el(9, label, 100, 420, 900, 540)))
+        val movedCheck = StepReviewPolicy.checkFreshness(target, moved, 5)
+        assertEquals(StepReviewFreshness.MOVED, movedCheck.verdict)
+        val type = VlmAction.Type(text = "مرحبا", reason = "r")
+        assertEquals(type, StepReviewPolicy.retargetActionAfterReview(type, movedCheck))
     }
 }

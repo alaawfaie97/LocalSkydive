@@ -1,9 +1,12 @@
 package com.localskydive.agent.engine
 
+import com.localskydive.agent.R
+
 import android.accessibilityservice.AccessibilityService
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.PointF
 import android.graphics.Rect
 import android.graphics.RectF
@@ -25,10 +28,15 @@ import com.localskydive.agent.ink.InkCanvasBaseline
 import com.localskydive.agent.ink.InkCanvasStop
 import com.localskydive.agent.ink.InkLine
 import com.localskydive.agent.ink.InkOverlayController
+import com.localskydive.agent.ink.InkStyle
 import com.localskydive.agent.ink.inkCanvasStop
 import com.localskydive.agent.ink.inkCanvasStopMessage
 import com.localskydive.agent.live.RealtimeLiveController
 import com.localskydive.agent.mcp.ExternalMcpClient
+import com.localskydive.agent.memory.CachedDecision
+import com.localskydive.agent.memory.DecisionCacheKey
+import com.localskydive.agent.memory.DecisionCachePolicy
+import com.localskydive.agent.memory.DecisionCacheStore
 import com.localskydive.agent.memory.LearnedStep
 import com.localskydive.agent.memory.LongTermMemoryStore
 import com.localskydive.agent.memory.MemoryCategory
@@ -400,6 +408,8 @@ object AgentOrchestrator {
         }
 
         activeJob = scope.launch {
+            RunJournal.begin(appCtx, trimmed, prefs)
+            val traceRunId = RunTrace.begin(appCtx, trimmed, prefs)
             pushState(
                 isRunning = true,
                 command = trimmed,
@@ -569,7 +579,7 @@ object AgentOrchestrator {
                     "Previous session restored from Task Ledger: goal=\"${restoredLedger.goal.take(120)}\" | done=[${restoredLedger.done.joinToString(", ")}] | remaining=[${restoredLedger.remaining.joinToString(", ")}]. Continue with the remaining targets — do NOT call pick_items again."
                 )
             }
-            // Destructive social goal (remove/unfriend): keep the safety net that blocks tapping any
+            // Destructive social goal (remove contact/friend): keep the safety net that blocks tapping any
             // Add/Accept/Follow control, plus any Call control unless explicitly requested.
             val allowCallControls = SafetyGuard.userRequestedCall(trimmed)
             val goalIsRemoveFriend = LocalVlmClient.isRemoveFriendCommand(trimmed) ||
@@ -602,6 +612,11 @@ object AgentOrchestrator {
             var lastScreenHash = ""
             var lastCompletedHandoffSig = ""
             var verificationNudgeIssued = false
+            val stylusReadyForRun = prefs.shizukuToolsEnabled && ShizukuBridge.isStylusShellReady()
+            val drawingRouteForRun = DrawingMacro.effectiveDrawingRoute(
+                trimmed, canvasSettingEnabled = prefs.canvasStylusDrawEnabled, stylusReady = stylusReadyForRun
+            )
+            val inkStyleForRun = InkStyle.resolve(trimmed, prefs.inkStyleDefaultStyle)
             val loopState = GuiLoopState(
                 appCtx = appCtx,
                 prefs = prefs,
@@ -609,6 +624,16 @@ object AgentOrchestrator {
                 vdActive = vdActive,
                 allowCallControls = allowCallControls,
                 goalIsRemoveFriend = goalIsRemoveFriend,
+                goalIsDrawing = DrawingMacro.isDrawingGoal(trimmed),
+                drawingEraseRequested = DrawingMacro.userExplicitlyAskedErase(trimmed),
+                drawingInkDefault = drawingRouteForRun == DrawingRoute.INK_OVERLAY && DrawingMacro.isDrawingGoal(trimmed),
+                canvasRouteRequested = drawingRouteForRun != DrawingRoute.INK_OVERLAY,
+                canvasStylusUnavailable = DrawingMacro.stylusCanvasUnavailable(
+                    trimmed,
+                    canvasSettingEnabled = prefs.canvasStylusDrawEnabled,
+                    stylusReady = stylusReadyForRun
+                ),
+                inkStyle = inkStyleForRun,
                 history = history,
                 recentTapKeys = recentTapKeys,
                 actionHistory = actionHistory,
@@ -875,12 +900,7 @@ object AgentOrchestrator {
                     pushState(logEntry = "🛡️ [Anti-Injection] تم تعقيم ${injReport.flaggedCount} محاولة حقن أوامر في نص الشاشة (${injReport.samples.firstOrNull().orEmpty()})")
                 }
 
-                // REAL success evidence for remove-friend tasks ONLY. A target name that merely is
-                // "not visible in the list" is NEVER evidence: names disappear after Search / scroll /
-                // back (that caused the log4 false positive: «سهام بنت المملكة» was credited as removed
-                // without any real removal). Accepted evidence here: explicit Snapchat success text in
-                // the UI. The live-execution block below adds the stronger Done evidence
-                // (confirm dialog «as a friend?» gone after Remove + «Done» button appeared).
+                // Accepted evidence for removal tasks: explicit removal success wording in the UI tree.
                 var removedNow: String? = null
                 var removalEvidence = ""
                 if (goalIsRemoveFriend) {
@@ -1067,10 +1087,13 @@ object AgentOrchestrator {
                                 somSnapshot = snapshot
                             )
                         } else {
+                            val traceOn = RunTrace.isActive()
+                            val nativeSink: ((Bitmap) -> Unit)? = if (traceOn) { bmp -> RunTrace.offerNativeFrame(bmp) } else null
                             service.captureScreenshotBase64(
                                 maxWidth = shotSpec.maxWidth,
                                 jpegQuality = shotSpec.jpegQuality,
-                                somSnapshot = snapshot
+                                somSnapshot = snapshot,
+                                nativeFrameSink = nativeSink
                             )
                         }
                     } finally {
@@ -1100,213 +1123,42 @@ object AgentOrchestrator {
                     badge = if (turboEnabled && !wasToolFollowUp && !loopState.lastTapProducedNoChange) "⚡ Decision2 · Step $step" else "$tag · Step $step",
                     logEntry = "📸 خطوة $step | UI Tree: ${treeMs}ms (${snapshot.elements.size} عنصر · ${snapshot.activeWindowCount} نافذة) | $shotInfo"
                 )
+                if (!vdActive && RunTrace.isActive() && !RunTrace.hasStagedNativeFrame()) {
+                    service.captureTraceNativeFrame { bmp -> RunTrace.offerNativeFrame(bmp) }
+                }
+                RunTrace.beginStep(step, snapshot, screenFp, screenshotB64, shotInfo)
 
-                // === TURBO DECISION 2 FAST STEP (~150ms, 0 output tokens!) ===
-                // Skip Decision 2 when inside our own LocalSkydive app, during tool follow-ups,
-                // active file extraction, after an unchanged tap, during zoom_inspect, or after scrolling once.
+                val cachedOutcome = tryReplayDecisionCacheIfEligible(
+                    appCtx, trimmed, loopState, snapshot, snapView, screenFp,
+                    preActionGen, preThinkWinGen, tag,
+                    wasToolFollowUp || inFileExtractionLoop || stepReviewStrict || activeZoom != null,
+                    { t, r -> noteTargetMention(t, r) }, { logRunTotals() }
+                )
+                if (cachedOutcome == true) return@launch
+                if (cachedOutcome == false) continue
+
                 val isSelfApp = snapshot.packageName == appCtx.packageName
-                val screenSig = screenFp
-                val screenBlocked = blockedByScreen.getOrPut(screenSig) { mutableSetOf() }
+                val screenBlocked = blockedByScreen.getOrPut(screenFp) { mutableSetOf() }
                 if (turboEnabled && !wasToolFollowUp && !inFileExtractionLoop && !isSelfApp &&
                     consecutiveDec2Scrolls == 0 && activeZoom == null && !loopState.lastTapProducedNoChange &&
                     !stepReviewStrict
                 ) {
-                    val dec = decisionClient.evaluateStep(
-                        apiKey = geminiKeyForDecision,
-                        userGoal = trimmed,
-                        snapshot = snapshot,
-                        screenshotBase64 = screenshotB64,
-                        history = history,
-                        blockedIndices = screenBlocked,
-                        sanitizePromptInjection = prefs.antiPromptInjectionEnabled,
-                        lastActionFeedback = loopState.lastActionFeedback,
-                        skipReasonIfUnchanged = loopState.lastTapProducedNoChange
+                    val decOut = runTurboDecisionStep(
+                        appCtx, prefs, service, loopState, geminiKeyForDecision, trimmed,
+                        snapshot, snapView, screenshotB64, screenFp, screenBlocked,
+                        history, recentTapKeys, recordedToolSteps, ledger,
+                        vdActive, allowCallControls, goalIsRemoveFriend,
+                        step, preActionGen, preThinkWinGen,
+                        onCheckFreshness = { g, w, pkg -> checkFreshnessBeforeAction(g, w, pkg) },
+                        onRecordFailure = { note -> recordRunFailure(note) },
+                        onSavePlaybook = { saveLearnedPlaybookIfSuccessful() },
+                        onLogTotals = { logRunTotals() },
+                        onMention = { lbl -> noteTargetMention(lbl) }
                     )
-                    if (SafetyGuard.isCancelled()) return@launch
-
-                    if (dec.ok) {
-                        totalDecInTok += dec.inputTokens
-                        val confPct = (dec.choiceConfidence * 100).toInt()
-                        val goalPct = (dec.goalAchievedProb * 100).toInt()
-                        val dangerPct = (dec.dangerProb * 100).toInt()
-
-                        if (prefs.safetyGuardEnabled && dec.dangerProb >= 0.85) {
-                            logRunTotals()
-                            finishWithAnswer(
-                                appCtx,
-                                prefs,
-                                badge = "🔒 Decision2 Block",
-                                answer = "Stopped by Safety Guard: screen contains a payment or sensitive action ($dangerPct%).",
-                                logEntry = "🔒 [⚡ ${dec.modelUsed} · ${dec.latencyMs}ms] حظر أمان (danger=$dangerPct%)"
-                            )
-                            return@launch
-                        }
-
-                        // Decision 2 may finish the run only when the Task Ledger has no remaining targets.
-                        val ledgerRemainingNow = ledger?.remaining.orEmpty()
-                        if (step > 1 && dec.goalAchievedProb >= 0.90 && ledgerRemainingNow.isEmpty()) {
-                            saveLearnedPlaybookIfSuccessful()
-                            logRunTotals()
-                            finishWithAnswer(
-                                appCtx,
-                                prefs,
-                                badge = "⚡ Done · ${dec.latencyMs}ms",
-                                answer = "Goal achieved successfully ✅",
-                                logEntry = "✅ [⚡ ${dec.modelUsed} · ${dec.latencyMs}ms | ${dec.inputTokens} tok] Goal achieved (goal=$goalPct%)"
-                            )
-                            return@launch
-                        } else if (step > 1 && dec.goalAchievedProb >= 0.90 && ledgerRemainingNow.isNotEmpty()) {
-                            history.add(
-                                "⚠️ Decision2 reported goal=$goalPct% but the Task Ledger still has remaining targets: [${ledgerRemainingNow.joinToString(", ")}]. Do NOT finish — continue with the first remaining target."
-                            )
-                            pushState(logEntry = "📒 [Decision2] Goal $goalPct% but Task Ledger has remaining targets (${ledgerRemainingNow.joinToString(", ")}) — continuing")
-                        }
-
-                        val minDecisionConf = if (dec.chosenOption.startsWith("el_")) 0.75 else 0.65
-                        if (dec.chosenOption.isNotBlank() && dec.choiceConfidence >= minDecisionConf) {
-                            when {
-                                dec.chosenOption.startsWith("el_") -> {
-                                    val idx = dec.chosenOption.removePrefix("el_").toIntOrNull()
-                                    val el = idx?.let { id -> snapshot.elements.firstOrNull { it.index == id } }
-                                    if (el != null) {
-                                        if (el.displayLabel.isBlank() || el.bestLogLabel.startsWith("#")) {
-                                            // Decision 2 must never tap an unlabeled/obfuscated control
-                                            // (#0_resource_name_obfuscated): hand the step to the main model.
-                                            screenBlocked.add(el.index)
-                                            history.add("🛡️ Decision2 picked an unlabeled control [${el.index}] (${el.bestLogLabel}) — skipped; the main model must identify the right labeled control.")
-                                            pushState(logEntry = "🛡️ [Decision2] تخطي عنصر بلا تسمية [${el.index}] \"${el.bestLogLabel}\" — تسليم للنموذج الرئيسي")
-                                        } else if (!allowCallControls && SafetyGuard.isCallControl(el.displayLabel, el.viewId)) {
-                                            screenBlocked.add(el.index)
-                                            history.add("⚠️ BLOCKED TAP: element [${el.index}] \"${el.bestLogLabel}\" is a CALL button — the user did NOT ask to call anyone.")
-                                            pushState(logEntry = "🛡️ [Decision2] Blocked unsolicited call control: [${el.index}] \"${el.bestLogLabel}\"")
-                                        } else if (goalIsRemoveFriend && LocalVlmClient.isAddFriendControlLabel(el.displayLabel, el.viewId)) {
-                                            // Block the Add/Accept/Follow control, then fall through to the MAIN model
-                                            // (no `continue` here: re-reading the same screen inflates stagnantSteps).
-                                            screenBlocked.add(el.index)
-                                            history.add("⚠️ BLOCKED TAP: element [${el.index}] \"${el.bestLogLabel}\" is an ADD/ACCEPT/FOLLOW control — the goal is to REMOVE, tapping it would add a friend. Pick a different control (never Add/Accept/Follow).")
-                                            pushState(logEntry = "🛡️ [Decision2] منع نقر [${el.index}] \"${el.bestLogLabel}\" — زر إضافة/قبول في مهمة إزالة الصداقة (تسليم الدور للنموذج الرئيسي)")
-                                        } else {
-                                                val decTapKey = "$screenFp|xy_${el.tapCenterX / 50}_${el.tapCenterY / 50}"
-                                                if (!recentTapKeys.contains(decTapKey)) {
-                                                    if (snapshot.packageName == appCtx.packageName &&
-                                                        (el.displayLabel.contains("تنفيذ الأمر") || el.viewId.contains("btnRunCommand"))
-                                                    ) {
-                                                        history.add("Blocked tapping LocalSkydive's own Run button — reply directly with answer/done or use an OS tool.")
-                                                        pushState(logEntry = "🛡️ منع النقر على زر تطبيقنا نفسه — جاري الرد مباشرة...")
-                                                        continue
-                                                    }
-                                                    when (checkFreshnessBeforeAction(preActionGen, preThinkWinGen, snapshot.packageName)) {
-                                                        "abort" -> return@launch
-                                                        "screen_off" -> {
-                                                            logRunTotals()
-                                                            finishWithAnswer(appCtx, prefs, "🔒 الشاشة مقفلة", "تم إيقاف المهمة لأن الشاشة أُغلقت.", "🔒 إيقاف تلقائي عند قفل الشاشة")
-                                                            return@launch
-                                                        }
-                                                        "window_unstable" -> {
-                                                            recordRunFailure("عدم استقرار النافذة أثناء التفكير")
-                                                            logRunTotals()
-                                                            finishWithAnswer(
-                                                                appCtx, prefs,
-                                                                badge = "⚠️ Window Unstable",
-                                                                answer = "Active window changed 3 times in a row while thinking — auto-stopped to prevent loops.",
-                                                                logEntry = "⚠️ توقف تلقائي: عدم استقرار النافذة (3 إعادات قراءة متتالية)"
-                                                            )
-                                                            return@launch
-                                                        }
-                                                        "reobserve" -> continue
-                                                    }
-                                                    // logggg (ملاحظة علاء): تحقق من لقطة طازجة أن العنصر لسا بنفس التسمية/viewId وغير مغطى بالكيبورد قبل النقر.
-                                                    if (!isDecision2TapTargetStillFresh(service, vdActive, snapshot, el)) {
-                                                        screenBlocked.add(el.index)
-                                                        history.add("⚠️ [Decision2] العنصر [${el.index}] \"${el.bestLogLabel}\" لم يعد مطابقاً في لقطة طازجة (اختفى/تغيّرت تسميته أو viewId/غطّاه الكيبورد) — تسليم للنموذج الرئيسي.")
-                                                        pushState(logEntry = "⚠️ [Decision2] تخطي [${el.index}] \"${el.bestLogLabel}\" — اللقطة الطازجة لا تطابقه؛ تسليم للنموذج الرئيسي")
-                                                        continue
-                                                    }
-                                                    recentTapKeys.addLast(decTapKey)
-                                                    if (recentTapKeys.size > 8) recentTapKeys.removeFirst()
-                                                    screenBlocked.add(el.index)
-                                                    val decLearnedStep = LearnedStep("gui_tap", el.bestLogLabel, el.viewId)
-                                                    val tx = el.tapCenterX.toFloat()
-                                                    val ty = el.tapCenterY.toFloat()
-                                                    if (!vdActive && prefs.liveAnnotationsEnabled) {
-                                                        TapIndicatorOverlay.showTapWithBox(appCtx, tx, ty, el.effectiveBounds, el.bestLogLabel.take(26))
-                                                        SkydiveOverlays.announce("⚡ ${el.bestLogLabel.take(28)}", 1600L)
-                                                    }
-                                                    if (vdActive && VirtualDisplayController.isActive()) {
-                                                        VirtualDisplayController.tap(tx, ty)
-                                                    } else {
-                                                        service.tapAt(tx, ty)
-                                                    }
-                                                    noteTargetMention(el.displayLabel)
-                                                    val note = "tap_element([${el.index}] \"${el.bestLogLabel}\" @${tx.toInt()},${ty.toInt()})"
-                                                    history.add(note)
-                                                    pushState(
-                                                        isRunning = true,
-                                                        badge = "⚡ ${dec.latencyMs}ms ($confPct%)",
-                                                        answer = "Quick tap: ${el.bestLogLabel}",
-                                                        logEntry = "⚡ [${dec.modelUsed} · ${dec.latencyMs}ms | conf=$confPct% | ${dec.inputTokens} tok] $note"
-                                                    )
-                                                    verifyScreenChangeAfterAction(
-                                                        snapshot, snapView, screenFp, "tap", note, decTapKey,
-                                                        targetElement = el, tapX = tx.toInt(), tapY = ty.toInt(),
-                                                        allowSelfHeal = true, settleMs = 420L,
-                                                        learnedStep = decLearnedStep
-                                                    )
-                                                    continue
-                                                } else {
-                                                    screenBlocked.add(el.index)
-                                                    pushState(logEntry = "🔄 [Anti-Loop Decision2] تخطي [${el.index}] المكرر والانتقال للنموذج الرئيسي...")
-                                                }
-                                        }
-                                    }
-                                }
-                                dec.chosenOption == "scroll_down" -> {
-                                    consecutiveDec2Scrolls++
-                                    recordedToolSteps.add(LearnedStep("gui_scroll", "down"))
-                                    if (vdActive && VirtualDisplayController.isActive()) {
-                                        VirtualDisplayController.scroll("down")
-                                    } else {
-                                        service.scroll("down")
-                                    }
-                                    history.add("scroll(down)")
-                                    pushState(logEntry = "⚡ [${dec.modelUsed} · ${dec.latencyMs}ms | conf=$confPct%] scroll(down)")
-                                    delay(500L)
-                                    continue
-                                }
-                                dec.chosenOption == "scroll_up" -> {
-                                    consecutiveDec2Scrolls++
-                                    recordedToolSteps.add(LearnedStep("gui_scroll", "up"))
-                                    if (vdActive && VirtualDisplayController.isActive()) {
-                                        VirtualDisplayController.scroll("up")
-                                    } else {
-                                        service.scroll("up")
-                                    }
-                                    history.add("scroll(up)")
-                                    pushState(logEntry = "⚡ [${dec.modelUsed} · ${dec.latencyMs}ms | conf=$confPct%] scroll(up)")
-                                    delay(500L)
-                                    continue
-                                }
-                                dec.chosenOption == "go_back" -> {
-                                    recordedToolSteps.add(LearnedStep("gui_back"))
-                                    if (vdActive && VirtualDisplayController.isActive()) {
-                                        VirtualDisplayController.pressBack()
-                                    } else {
-                                        service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
-                                    }
-                                    history.add("back")
-                                    pushState(logEntry = "⚡ [${dec.modelUsed} · ${dec.latencyMs}ms | conf=$confPct%] back")
-                                    delay(700L)
-                                    continue
-                                }
-                            }
-                        } else {
-                            pushState(
-                                logEntry = "⚡ [${dec.modelUsed} · ${dec.latencyMs}ms] تحويل للنموذج الرئيسي (choice=${dec.chosenOption}, conf=$confPct%, goal=$goalPct%)"
-                            )
-                        }
-                    } else {
-                        pushState(logEntry = "⚠️ [${dec.modelUsed}] ${dec.errorMessage} — متابعة عبر النموذج الرئيسي...")
-                    }
+                    totalDecInTok += decOut.decInputTokens
+                    if (decOut.scrolled) consecutiveDec2Scrolls++
+                    if (decOut.finished) return@launch
+                    if (decOut.handledContinue) continue
                 }
 
                 // Main VLM turn — reset Decision 2 scroll lock & unchanged-tap bypass so Decision 2 can assist on fresh screens
@@ -1358,7 +1210,10 @@ object AgentOrchestrator {
                         zoomNotice = zoomNoticeForPrompt,
                         stepSummaries = loopState.stepSummaries.toList(),
                         deepReadEnabled = prefs.screenDeepReadEnabled,
-                        inkSink = InkOverlayController
+                        inkSink = InkOverlayController,
+                        inkStyle = loopState.inkStyle,
+                        canvasStylusRouteEnabled = prefs.canvasStylusDrawEnabled,
+                        stylusReady = shizukuReady
                     )
                 }
                 if (pauseController.changedSince(turnPauseEpoch)) {
@@ -1382,6 +1237,10 @@ object AgentOrchestrator {
                 if (vlmResp.action !is VlmAction.DrawInk && InkOverlayController.isShowing()) {
                     InkOverlayController.clear()
                 }
+                if (DrawingFlowCoordinator.rejectNonInkWhileSwitchPending(loopState, vlmResp.action, timingStr)) {
+                    skipNextScreenshot = false
+                    continue
+                }
 
                 when (val action = vlmResp.action) {
                     is VlmAction.Answer -> {
@@ -1400,8 +1259,13 @@ object AgentOrchestrator {
                     }
 
                     is VlmAction.DrawInk -> {
-                        handleDrawInkAction(appCtx, loopState, action, snapshot, timingStr) { logRunTotals() }
+                        DrawingFlowCoordinator.handleDrawInkAction(appCtx, loopState, action, snapshot, timingStr) { logRunTotals() }
                         return@launch
+                    }
+
+                    is VlmAction.DrawPath, is VlmAction.DrawPaths, is VlmAction.DrawShape -> {
+                        if (dispatchDrawVlmAction(loopState, action, snapshot, snapView, screenFp, timingStr)) return@launch
+                        continue
                     }
 
                     is VlmAction.DraftEmail -> {
@@ -1473,293 +1337,60 @@ object AgentOrchestrator {
                         return@launch
                     }
 
-                    // === Universal Android OS Tool Execution (Feeds output back to AI!) ===
-                    is VlmAction.ListApps -> {
-                        val res = toolBox.listInstalledApps(action.query)
-                        history.add("Tool(list_apps '${action.query}') => ${res.output.take(1500)}")
-                        pushState(logEntry = "🧰 [$timingStr] list_apps('${action.query}')")
-                        skipNextScreenshot = true
-                        continue
-                    }
-
-                    is VlmAction.OpenApp -> {
-                        val res = if (vdActive && VirtualDisplayController.isActive()) {
-                            VirtualDisplayController.launchApp(appCtx, action.appName)
-                        } else {
-                            toolBox.openApp(action.appName)
-                        }
-                        if (res.ok) {
-                            recordedToolSteps.add(LearnedStep("open_app", action.appName))
-                            loopState.lastActionFeedback = "Opened app '${action.appName}'."
-                        }
-                        history.add("Tool(open_app '${action.appName}') => ${res.output}")
-                        pushState(
-                            isRunning = true,
-                            badge = "$tag · ${vlmResp.timings.totalMs}ms",
-                            answer = res.output,
-                            logEntry = "🚀 [$timingStr] open_app: ${res.output}"
+                    // === Universal Android OS Tool Execution (extracted to keep invokeSuspend compact) ===
+                    is VlmAction.ListApps,
+                    is VlmAction.OpenApp,
+                    is VlmAction.GetAppInfo,
+                    is VlmAction.GetDeviceInfo,
+                    is VlmAction.OpenUri,
+                    is VlmAction.OpenSettings,
+                    is VlmAction.MediaControl,
+                    is VlmAction.Clipboard,
+                    is VlmAction.ReadFile,
+                    is VlmAction.ShizukuShell -> {
+                        val toolOut = handleSimpleOsToolAction(
+                            appCtx, prefs, toolBox, loopState, action, goalIsRemoveFriend,
+                            vdActive, shizukuReady, tag, vlmResp.timings.totalMs, timingStr, history, recordedToolSteps
                         )
-                        if (res.openedExternalScreen) delay(900L)
-                        continue
-                    }
-
-                    is VlmAction.GetAppInfo -> {
-                        val res = toolBox.getAppInfo(action.appName)
-                        if (res.ok) recordedToolSteps.add(LearnedStep("get_app_info", action.appName))
-                        history.add("Tool(get_app_info '${action.appName}') => ${res.output}")
-                        pushState(logEntry = "🧰 [$timingStr] get_app_info: ${res.output}")
-                        skipNextScreenshot = true
-                        continue
-                    }
-
-                    is VlmAction.GetDeviceInfo -> {
-                        val res = toolBox.getDeviceInfo()
-                        recordedToolSteps.add(LearnedStep("get_device_info"))
-                        history.add("Tool(get_device_info) => ${res.output}")
-                        pushState(logEntry = "🧰 [$timingStr] get_device_info تم الجلب")
-                        skipNextScreenshot = true
-                        continue
-                    }
-
-                    is VlmAction.OpenUri -> {
-                        val openUriDelayMs = handleOpenUriAction(
-                            action, goalIsRemoveFriend, vdActive, prefs, toolBox, timingStr, history, recordedToolSteps
-                        )
-                        if (openUriDelayMs > 0L) delay(openUriDelayMs)
-                        continue
-                    }
-
-                    is VlmAction.OpenSettings -> {
-                        val res = toolBox.openSettings(action.section)
-                        if (res.ok) recordedToolSteps.add(LearnedStep("open_settings", action.section))
-                        history.add("Tool(open_settings '${action.section}') => ${res.output}")
-                        pushState(logEntry = "⚙️ [$timingStr] open_settings: ${res.output}")
-                        if (res.openedExternalScreen) delay(800L)
-                        continue
-                    }
-
-                    is VlmAction.MediaControl -> {
-                        val res = toolBox.mediaControl(action.command)
-                        if (res.ok) recordedToolSteps.add(LearnedStep("media_control", action.command))
-                        history.add("Tool(media_control '${action.command}') => ${res.output}")
-                        pushState(logEntry = "🎵 [$timingStr] media: ${res.output}")
-                        skipNextScreenshot = true
-                        continue
-                    }
-
-                    is VlmAction.Clipboard -> {
-                        val res = toolBox.clipboard(action.op, action.text)
-                        history.add("Tool(clipboard '${action.op}') => ${res.output}")
-                        pushState(logEntry = "📋 [$timingStr] clipboard: ${res.output.take(80)}")
-                        skipNextScreenshot = true
+                        if (toolOut.skipNext) skipNextScreenshot = true
+                        if (toolOut.delayMs > 0L) delay(toolOut.delayMs)
                         continue
                     }
 
                     is VlmAction.WriteFile -> {
-                        inFileExtractionLoop = true
-                        val fileKey = action.filename.trim().lowercase()
-                        val effectiveAppend = if (filesStartedThisRun.add(fileKey)) false else true
-
-                        // If model called write_file twice in a row WITHOUT scrolling in between,
-                        // do NOT mistake it for end-of-list — automatically scroll down cleanly!
-                        if (effectiveAppend && !scrolledSinceLastWrite) {
-                            service.scroll("down", distanceFraction = 0.42f, durationMs = 680L)
-                            scrolledSinceLastWrite = true
-                            history.add("auto_scroll(down) before next write")
-                            pushState(logEntry = "↕️ تمرير تلقائي (down) قبل قراءة الصفحة التالية...")
-                            skipNextScreenshot = false
-                            delay(550L)
-                            continue
-                        }
-
-                        val res = toolBox.writeFile(action.filename, action.content, effectiveAppend)
-                        val zeroAdded = res.ok && effectiveAppend && scrolledSinceLastWrite &&
-                            res.output.contains("(+0 new,") && !res.output.contains(", 0 dupes skipped")
-                        if (zeroAdded) {
-                            consecutiveZeroNewLines++
-                        } else if (res.ok) {
-                            consecutiveZeroNewLines = 0
-                            stagnantSteps = 0
-                        }
-                        if (res.ok) {
-                            scrolledSinceLastWrite = false
-                        }
-
-                        history.add("Tool(write_file '${action.filename}' append=$effectiveAppend) => ${res.output}")
-                        pushState(
-                            isRunning = true,
-                            badge = "💾 Saving File",
-                            answer = res.output,
-                            logEntry = "💾 [$timingStr] write_file: ${res.output}"
+                        val wf = handleWriteFileAction(
+                            appCtx, prefs, toolBox, service, action, timingStr, history,
+                            filesStartedThisRun, scrolledSinceLastWrite, consecutiveZeroNewLines,
+                            onSavePlaybook = { note -> saveLearnedPlaybookIfSuccessful(note) },
+                            onLogTotals = { logRunTotals() }
                         )
-
-                        // Auto-finish ONLY when we ACTUALLY scrolled down and ALL visible lines were dupes twice!
-                        if (effectiveAppend && consecutiveZeroNewLines >= 2) {
-                            saveLearnedPlaybookIfSuccessful(res.output)
-                            logRunTotals()
-                            finishWithAnswer(
-                                appCtx,
-                                prefs,
-                                badge = "💾 List Complete",
-                                answer = "Full list saved without duplicates: ${res.output}",
-                                logEntry = "✅ وصلنا فعلياً لنهاية القائمة (0 أسطر جديدة بعد التمرير) — اكتمل الحفظ!"
-                            )
-                            return@launch
-                        }
-
-                        // Only scroll when write succeeded AND the model itself requests scroll_after
-                        if (res.ok && action.scrollAfter.isNotBlank()) {
-                            service.scroll(action.scrollAfter, distanceFraction = 0.44f, durationMs = 520L)
-                            scrolledSinceLastWrite = true
-                            history.add("scroll(${action.scrollAfter})")
-                            pushState(logEntry = "↕️ تمرير هادئ (${action.scrollAfter}) للصفحة التالية...")
-                            skipNextScreenshot = false
-                            delay(260L)
-                        } else if (!res.ok) {
-                            // Re-send current screenshot so the model can read and extract the screen cleanly
-                            skipNextScreenshot = false
-                        } else {
-                            skipNextScreenshot = true
-                        }
-                        continue
-                    }
-
-                    is VlmAction.ReadFile -> {
-                        val res = toolBox.readFile(action.filename)
-                        history.add("Tool(read_file '${action.filename}') => ${res.output}")
-                        pushState(logEntry = "📄 [$timingStr] read_file: ${action.filename}")
-                        skipNextScreenshot = true
+                        inFileExtractionLoop = true
+                        scrolledSinceLastWrite = wf.scrolledSinceLastWrite
+                        consecutiveZeroNewLines = wf.consecutiveZeroNewLines
+                        if (wf.resetStagnation) stagnantSteps = 0
+                        skipNextScreenshot = wf.skipNextScreenshot
+                        if (wf.delayMs > 0L) delay(wf.delayMs)
+                        if (wf.finished) return@launch
                         continue
                     }
 
                     is VlmAction.PickItems -> {
-                        val activeLedger = ledger
-                        if (activeLedger != null && activeLedger.remaining.isNotEmpty()) {
-                            // The selected targets already live in the Task Ledger — never re-open the
-                            // picker (log2: a corrective follow-up re-ran pick_items with 296 items).
-                            val remText = activeLedger.remaining.joinToString(", ")
-                            history.add(
-                                "Tool(pick_items) => REJECTED: the user's selected targets are already stored in the Task Ledger. Remaining: [$remText]. Do NOT ask the user to pick again — continue handling these remaining targets."
-                            )
-                            pushState(
-                                logEntry = "📒 منع إعادة pick_items — الأهداف محفوظة في Task Ledger. المتبقي (${activeLedger.remaining.size}): ${remText.take(200)}"
-                            )
-                            skipNextScreenshot = true
-                            continue
-                        }
-                        var resolvedLabel = action.sourceFile
-                        var resolvedError = ""
-                        val items: List<String> = if (action.sourceFile.isNotBlank()) {
-                            val fileRes = toolBox.readFileLines(action.sourceFile)
-                            if (fileRes.ok) {
-                                resolvedLabel = fileRes.resolvedFilename
-                                fileRes.lines
-                            } else if (action.items.isNotEmpty()) {
-                                action.items
-                            } else {
-                                resolvedError = fileRes.error
-                                emptyList()
-                            }
-                        } else {
-                            action.items
-                        }
-
-                        if (items.isEmpty()) {
-                            val errMsg = resolvedError.ifBlank {
-                                "No items available to display in pick_items."
-                            }
-                            history.add("Tool(pick_items '$resolvedLabel') => Error: $errMsg")
-                            pushState(logEntry = "⚠️ [$timingStr] pick_items فشل: $errMsg")
-                            skipNextScreenshot = true
-                            continue
-                        }
-
-                        val title = action.title.ifBlank { "اختر من القائمة" }
-                        val confirmLabel = action.confirmLabel.ifBlank { "تأكيد الاختيار" }
-                        pushState(
-                            isRunning = true,
-                            badge = "☑️ Waiting for selection (${items.size} items)...",
-                            logEntry = "☑️ [$timingStr] pick_items: عرض ${items.size} عنصر للمستخدم"
-                        )
-
-                        val pickRes = ItemPickerBridge.requestSelection(
-                            appCtx,
-                            PickerRequest(
-                                title = title,
-                                items = items,
-                                multiSelect = action.multiSelect,
-                                confirmLabel = confirmLabel
-                            )
+                        val pk = handlePickItemsAction(
+                            appCtx, service, toolBox, loopState, action, snapshot, trimmed,
+                            goalIsRemoveFriend, lastForeignPackage, timingStr, history, ledger, selectedTargetNames
                         )
                         if (SafetyGuard.isCancelled()) return@launch
-
-                        loopState.userTouchedDuringRun.set(false)
-                        loopState.consecutiveReobserves = 0
-                        stagnantSteps = 0
-                        lastScreenHash = ""
-                        consecutiveModelErrors = 0
-
-                        if (pickRes.cancelled || pickRes.selectedItems.isEmpty()) {
-                            history.add(
-                                "Tool(pick_items) => User cancelled or selected 0 items. Stop and confirm cancellation with {\"action\":\"done\",\"text\":\"...\"}."
-                            )
-                            pushState(logEntry = "❎ ألغى المستخدم الاختيار")
-                            skipNextScreenshot = true
-                        } else {
-                            val chosenBlock = pickRes.selectedItems
-                                .mapIndexed { idx, item -> "${idx + 1}. $item" }
-                                .joinToString("\n")
-                            userSelectionText =
-                                "Selected ${pickRes.selectedItems.size} item(s):\n$chosenBlock"
-                            selectedTargetNames.clear()
-                            selectedTargetNames.addAll(pickRes.selectedItems)
-                            val ledgerApp = when {
-                                snapshot.packageName.isNotBlank() && snapshot.packageName != appCtx.packageName -> snapshot.packageName
-                                lastForeignPackage.isNotBlank() -> lastForeignPackage
-                                else -> SkillMemoryStore.detectAppHint(trimmed)
-                            }
-                            val ledgerType = SkillMemoryStore.detectTaskType(trimmed).ifBlank {
-                                if (goalIsRemoveFriend) "remove_friend" else ""
-                            }
-                            val newLedger = TaskLedger(
-                                goal = trimmed,
-                                taskType = ledgerType,
-                                appPackage = ledgerApp,
-                                targets = pickRes.selectedItems.toList(),
-                                done = emptyList(),
-                                lastSuccessEvidence = "",
-                                updatedAt = System.currentTimeMillis()
-                            )
-                            ledger = newLedger
+                        if (pk.createdLedger != null) {
+                            ledger = pk.createdLedger
                             inProgressTarget = ""
-                            TaskLedgerStore.save(appCtx, newLedger)
-                            history.add(
-                                "Task Ledger created: selected=[${pickRes.selectedItems.joinToString(", ")}], done=[], remaining=[${pickRes.selectedItems.joinToString(", ")}]."
-                            )
-                            history.add(
-                                "Tool(pick_items) => User selected ${pickRes.selectedItems.size} item(s):\n$chosenBlock\nNow execute the user's requested action on ONLY these selected items."
-                            )
-                            pushState(
-                                isRunning = true,
-                                badge = "✅ Selected ${pickRes.selectedItems.size}",
-                                logEntry = "☑️ اختار المستخدم (${pickRes.selectedItems.size}): ${pickRes.selectedItems.joinToString(", ").take(220)} | 📒 Task Ledger (${pickRes.selectedItems.size} أهداف)"
-                            )
-                            // Poll up to ~1200ms for ItemPickerActivity to finish and return to the underlying app
-                            for (attempt in 0 until 8) {
-                                delay(150L)
-                                val fg = service.resolveForegroundPackage()
-                                if (fg.isNotBlank() && fg != appCtx.packageName) break
-                            }
-                            loopState.userTouchedDuringRun.set(false)
-                            skipNextScreenshot = false
+                            userSelectionText = pk.userSelectionText
                         }
-                        continue
-                    }
-
-                    is VlmAction.ShizukuShell -> {
-                        skipNextScreenshot = handleShizukuShellAction(
-                            action, shizukuReady, timingStr, history, recordedToolSteps
-                        )
+                        if (pk.resetLoopState) {
+                            stagnantSteps = 0
+                            lastScreenHash = ""
+                            consecutiveModelErrors = 0
+                        }
+                        skipNextScreenshot = pk.skipNextScreenshot
                         continue
                     }
 
@@ -1804,7 +1435,7 @@ object AgentOrchestrator {
                     is VlmAction.PointToElement,
                     is VlmAction.Back,
                     is VlmAction.Home -> {
-                        val reviewOutcome = reviewStepIfNeeded(loopState, action, snapshot)
+                        val (reviewOutcome, effectiveAction) = reviewStepIfNeeded(loopState, action, snapshot)
                         if (reviewOutcome == StepReviewGate.REJECTED) return@launch
                         if (reviewOutcome == StepReviewGate.RETRY) {
                             skipNextScreenshot = false
@@ -1815,7 +1446,7 @@ object AgentOrchestrator {
                         loopState.inFileExtractionLoop = inFileExtractionLoop
                         val shouldFinish = handleGuiActionImpl(
                             state = loopState,
-                            action = action,
+                            action = effectiveAction,
                             snapshot = snapshot,
                             snapView = snapView,
                             screenFp = screenFp,
@@ -1826,6 +1457,10 @@ object AgentOrchestrator {
                             timingStr = timingStr,
                             onMention = { t, r -> noteTargetMention(t, r) },
                             onLogRunTotals = { logRunTotals() }
+                        )
+                        updateDecisionCacheOutcome(
+                            appCtx, trimmed, effectiveAction, snapshot, screenFp,
+                            loopState.lastVerifyChanged, fromDecisionCache = false, cacheKeyOverride = null
                         )
                         skipNextScreenshot = loopState.skipNextScreenshot
                         scrolledSinceLastWrite = loopState.scrolledSinceLastWrite
@@ -1872,78 +1507,19 @@ object AgentOrchestrator {
                         pushState(logEntry = "✅ استأنف المستخدم المهمة")
                     }
 
-                    is VlmAction.Remember -> {
-                        val cat = try {
-                            MemoryCategory.valueOf(action.category.uppercase())
-                        } catch (_: Exception) {
-                            MemoryCategory.GENERAL_FACT
-                        }
-                        val entities = listOfNotNull(
-                            lastForeignPackage.takeIf { it.isNotBlank() },
-                            action.subject.takeIf { it.isNotBlank() },
-                            action.obj.takeIf { it.isNotBlank() }
-                        )
-                        if (action.fact.isNotBlank()) {
-                            LongTermMemoryStore.rememberFact(appCtx, action.fact, cat, entities = entities)
-                        }
-                        if (action.subject.isNotBlank() && action.predicate.isNotBlank() && action.obj.isNotBlank()) {
-                            LongTermMemoryStore.rememberRelation(appCtx, action.subject, action.predicate, action.obj)
-                        }
-                        memoryBlock = LongTermMemoryStore.queryHybrid(appCtx, trimmed, lastForeignPackage, maxChars = 1100)
-                        history.add("Tool(remember) => Saved to long-term memory graph.")
-                        pushState(logEntry = "🕸️ [$timingStr] حفظ بالذاكرة: ${action.fact.ifBlank { "${action.subject}->${action.obj}" }}")
-                        skipNextScreenshot = true
-                        continue
-                    }
-
-                    is VlmAction.Recall -> {
-                        val q = action.query.ifBlank { trimmed }
-                        val recalled = LongTermMemoryStore.queryHybrid(appCtx, q, lastForeignPackage, maxChars = 1400)
-                        history.add("Tool(recall '$q') => ${recalled.ifBlank { "No matching memories found." }}")
-                        pushState(logEntry = "🕸️ [$timingStr] recall('$q')")
-                        skipNextScreenshot = true
-                        continue
-                    }
-
-                    is VlmAction.McpCall -> {
-                        val res = ExternalMcpClient.callTool(appCtx, action.server, action.tool, action.arguments)
-                        history.add("Tool(mcp_call ${action.server}/${action.tool}) => ${res.output}")
-                        pushState(logEntry = "🔌 [$timingStr] MCP ${action.server}/${action.tool}: ${res.output.take(140)}")
-                        skipNextScreenshot = true
-                        continue
-                    }
-
-                    is VlmAction.SetAlarm -> {
-                        val res = toolBox.setAlarm(action.hour, action.minute, action.message)
-                        history.add("Tool(set_alarm ${action.hour}:${action.minute}) => ${res.output}")
-                        pushState(logEntry = "⏰ [$timingStr] ${res.output}")
-                        if (res.openedExternalScreen) delay(700L)
-                        continue
-                    }
-
-                    is VlmAction.SetTimer -> {
-                        val res = toolBox.setTimer(action.seconds, action.message)
-                        history.add("Tool(set_timer ${action.seconds}s) => ${res.output}")
-                        pushState(logEntry = "⏱️ [$timingStr] ${res.output}")
-                        if (res.openedExternalScreen) delay(700L)
-                        continue
-                    }
-
-                    is VlmAction.CreateCalendarEvent -> {
-                        val res = toolBox.createCalendarEvent(
-                            action.title, action.description, action.location, action.startMillis
-                        )
-                        history.add("Tool(create_calendar_event) => ${res.output}")
-                        pushState(logEntry = "📅 [$timingStr] ${res.output}")
-                        if (res.openedExternalScreen) delay(700L)
-                        continue
-                    }
-
+                    is VlmAction.Remember,
+                    is VlmAction.Recall,
+                    is VlmAction.McpCall,
+                    is VlmAction.SetAlarm,
+                    is VlmAction.SetTimer,
+                    is VlmAction.CreateCalendarEvent,
                     is VlmAction.GetNotifications -> {
-                        val res = toolBox.getNotifications(filterPkg = action.filterPkg)
-                        history.add("Tool(get_notifications) => ${res.output.take(1600)}")
-                        pushState(logEntry = "🔔 [$timingStr] get_notifications(${action.filterPkg})")
-                        skipNextScreenshot = true
+                        val auxRes = handleAuxOsToolAction(
+                            appCtx, toolBox, action, trimmed, lastForeignPackage, timingStr, history
+                        )
+                        if (auxRes.updatedMemoryBlock != null) memoryBlock = auxRes.updatedMemoryBlock
+                        if (auxRes.skipNext) skipNextScreenshot = true
+                        if (auxRes.delayMs > 0L) delay(auxRes.delayMs)
                         continue
                     }
                 }
@@ -1959,6 +1535,7 @@ object AgentOrchestrator {
                 logEntry = "ℹ️ توقف وقائي بعد $emergencyCircuitBreaker خطوة"
             )
             } finally {
+                RunTrace.finish(appCtx, traceRunId)
                 service.removeServiceEventListener(serviceListener)
                 if (!vdActive) {
                     SkydiveOverlays.setVisibleForScreenshot(true)
@@ -2106,6 +1683,198 @@ object AgentOrchestrator {
         return outcome()
     }
 
+    private data class TurboDecisionOut(
+        val decInputTokens: Int = 0,
+        val scrolled: Boolean = false,
+        val handledContinue: Boolean = false,
+        val finished: Boolean = false
+    )
+
+    private suspend fun runTurboDecisionStep(
+        appCtx: Context,
+        prefs: AgentPreferences,
+        service: SkydiveAccessibilityService,
+        loopState: GuiLoopState,
+        geminiKeyForDecision: String,
+        trimmed: String,
+        snapshot: ScreenSnapshot,
+        snapView: ScreenVerifier.SnapshotView,
+        screenshotB64: String?,
+        screenFp: String,
+        screenBlocked: MutableSet<Int>,
+        history: MutableList<String>,
+        recentTapKeys: ArrayDeque<String>,
+        recordedToolSteps: MutableList<LearnedStep>,
+        ledger: TaskLedger?,
+        vdActive: Boolean,
+        allowCallControls: Boolean,
+        goalIsRemoveFriend: Boolean,
+        step: Int,
+        preActionGen: Long,
+        preThinkWinGen: Long,
+        onCheckFreshness: suspend (Long, Long, String) -> String,
+        onRecordFailure: (String) -> Unit,
+        onSavePlaybook: () -> Unit,
+        onLogTotals: () -> Unit,
+        onMention: (String) -> Unit
+    ): TurboDecisionOut {
+        val dec = decisionClient.evaluateStep(
+            apiKey = geminiKeyForDecision,
+            userGoal = trimmed,
+            snapshot = snapshot,
+            screenshotBase64 = screenshotB64,
+            history = history,
+            blockedIndices = screenBlocked,
+            sanitizePromptInjection = prefs.antiPromptInjectionEnabled,
+            lastActionFeedback = loopState.lastActionFeedback,
+            skipReasonIfUnchanged = loopState.lastTapProducedNoChange
+        )
+        if (SafetyGuard.isCancelled()) return TurboDecisionOut(finished = true)
+        if (!dec.ok) {
+            pushState(logEntry = "⚠️ [${dec.modelUsed}] ${dec.errorMessage} — falling back to main model...")
+            return TurboDecisionOut()
+        }
+        val decTok = dec.inputTokens
+        val confPct = (dec.choiceConfidence * 100).toInt()
+        val goalPct = (dec.goalAchievedProb * 100).toInt()
+        val dangerPct = (dec.dangerProb * 100).toInt()
+
+        if (prefs.safetyGuardEnabled && dec.dangerProb >= 0.85) {
+            onLogTotals()
+            finishWithAnswer(
+                appCtx, prefs,
+                badge = "🔒 Decision2 Block",
+                answer = "Stopped by Safety Guard: screen contains a payment or sensitive action ($dangerPct%).",
+                logEntry = "🔒 [⚡ ${dec.modelUsed} · ${dec.latencyMs}ms] safety block (danger=$dangerPct%)"
+            )
+            return TurboDecisionOut(decTok, finished = true)
+        }
+
+        val ledgerRemainingNow = ledger?.remaining.orEmpty()
+        if (step > 1 && dec.goalAchievedProb >= 0.90 && ledgerRemainingNow.isEmpty()) {
+            onSavePlaybook()
+            onLogTotals()
+            finishWithAnswer(
+                appCtx, prefs,
+                badge = "⚡ Done · ${dec.latencyMs}ms",
+                answer = "Goal achieved successfully ✅",
+                logEntry = "✅ [⚡ ${dec.modelUsed} · ${dec.latencyMs}ms | $decTok tok] Goal achieved (goal=$goalPct%)"
+            )
+            return TurboDecisionOut(decTok, finished = true)
+        } else if (step > 1 && dec.goalAchievedProb >= 0.90 && ledgerRemainingNow.isNotEmpty()) {
+            history.add("⚠️ Decision2 reported goal=$goalPct% but Task Ledger has remaining targets: [${ledgerRemainingNow.joinToString(", ")}]. Continue with the next target.")
+            pushState(logEntry = "📒 [Decision2] Goal $goalPct% but ${ledgerRemainingNow.size} target(s) remaining — continuing")
+        }
+
+        val minDecisionConf = if (dec.chosenOption.startsWith("el_")) 0.75 else 0.65
+        if (dec.chosenOption.isBlank() || dec.choiceConfidence < minDecisionConf) {
+            pushState(logEntry = "⚡ [${dec.modelUsed} · ${dec.latencyMs}ms] Handing off to main model (choice=${dec.chosenOption}, conf=$confPct%, goal=$goalPct%)")
+            return TurboDecisionOut(decTok)
+        }
+
+        when {
+            dec.chosenOption.startsWith("el_") -> {
+                val idx = dec.chosenOption.removePrefix("el_").toIntOrNull()
+                val el = idx?.let { id -> snapshot.elements.firstOrNull { it.index == id } } ?: return TurboDecisionOut(decTok)
+                if (el.displayLabel.isBlank() || el.bestLogLabel.startsWith("#")) {
+                    screenBlocked.add(el.index)
+                    history.add("🛡️ Decision2 picked an unlabeled control [${el.index}] (${el.bestLogLabel}) — skipped for main model.")
+                    pushState(logEntry = "🛡️ [Decision2] Skipped unlabeled [${el.index}]")
+                    return TurboDecisionOut(decTok)
+                }
+                if (!allowCallControls && SafetyGuard.isCallControl(el.displayLabel, el.viewId)) {
+                    screenBlocked.add(el.index)
+                    history.add("⚠️ BLOCKED TAP: [${el.index}] \"${el.bestLogLabel}\" is a CALL button.")
+                    pushState(logEntry = "🛡️ [Decision2] Blocked unsolicited call control [${el.index}]")
+                    return TurboDecisionOut(decTok)
+                }
+                if (goalIsRemoveFriend && LocalVlmClient.isAddFriendControlLabel(el.displayLabel, el.viewId)) {
+                    screenBlocked.add(el.index)
+                    history.add("⚠️ BLOCKED TAP: [${el.index}] \"${el.bestLogLabel}\" is an ADD/ACCEPT/FOLLOW control during removal task.")
+                    pushState(logEntry = "🛡️ [Decision2] Blocked add/accept control [${el.index}]")
+                    return TurboDecisionOut(decTok)
+                }
+                val decTapKey = "$screenFp|xy_${el.tapCenterX / 50}_${el.tapCenterY / 50}"
+                if (recentTapKeys.contains(decTapKey)) {
+                    screenBlocked.add(el.index)
+                    pushState(logEntry = "🔄 [Anti-Loop Decision2] Skipped repeated [${el.index}]")
+                    return TurboDecisionOut(decTok)
+                }
+                if (snapshot.packageName == appCtx.packageName &&
+                    (el.displayLabel.contains("Run") || el.viewId.contains("btnRunCommand"))
+                ) {
+                    history.add("Blocked tapping LocalSkydive own Run button — reply directly.")
+                    return TurboDecisionOut(decTok, handledContinue = true)
+                }
+                when (onCheckFreshness(preActionGen, preThinkWinGen, snapshot.packageName)) {
+                    "abort" -> return TurboDecisionOut(decTok, finished = true)
+                    "screen_off" -> {
+                        onLogTotals()
+                        finishWithAnswer(appCtx, prefs, "🔒 Screen locked", "Task stopped because the screen turned off.", "🔒 Auto-stopped on screen lock")
+                        return TurboDecisionOut(decTok, finished = true)
+                    }
+                    "window_unstable" -> {
+                        onRecordFailure("window unstable during thinking")
+                        onLogTotals()
+                        finishWithAnswer(appCtx, prefs, "⚠️ Window Unstable", "Active window changed 3 times while thinking — auto-stopped.", "⚠️ Auto-stopped: window unstable")
+                        return TurboDecisionOut(decTok, finished = true)
+                    }
+                    "reobserve" -> return TurboDecisionOut(decTok, handledContinue = true)
+                }
+                if (!isDecision2TapTargetStillFresh(service, vdActive, snapshot, el)) {
+                    screenBlocked.add(el.index)
+                    history.add("⚠️ [Decision2] [${el.index}] \"${el.bestLogLabel}\" is stale on fresh snapshot — handing off.")
+                    return TurboDecisionOut(decTok, handledContinue = true)
+                }
+                recentTapKeys.addLast(decTapKey)
+                if (recentTapKeys.size > 8) recentTapKeys.removeFirst()
+                screenBlocked.add(el.index)
+                val tx = el.tapCenterX.toFloat()
+                val ty = el.tapCenterY.toFloat()
+                if (!vdActive && prefs.liveAnnotationsEnabled) {
+                    TapIndicatorOverlay.showTapWithBox(appCtx, tx, ty, el.effectiveBounds, el.bestLogLabel.take(26))
+                    SkydiveOverlays.announce("⚡ ${el.bestLogLabel.take(28)}", 1600L)
+                }
+                if (vdActive && VirtualDisplayController.isActive()) VirtualDisplayController.tap(tx, ty) else service.tapAt(tx, ty)
+                onMention(el.displayLabel)
+                val note = "tap_element([${el.index}] \"${el.bestLogLabel}\" @${tx.toInt()},${ty.toInt()})"
+                history.add(note)
+                pushState(isRunning = true, badge = "⚡ ${dec.latencyMs}ms ($confPct%)", answer = "Quick tap: ${el.bestLogLabel}", logEntry = "⚡ [${dec.modelUsed} · ${dec.latencyMs}ms | conf=$confPct% | $decTok tok] $note")
+                verifyScreenChangeImpl(
+                    loopState, snapshot, snapView, screenFp, "tap", note, decTapKey,
+                    targetElement = el, tapX = tx.toInt(), tapY = ty.toInt(),
+                    allowSelfHeal = true, settleMs = 420L, learnedStep = LearnedStep("gui_tap", el.bestLogLabel, el.viewId)
+                )
+                return TurboDecisionOut(decTok, handledContinue = true)
+            }
+            dec.chosenOption == "scroll_down" -> {
+                recordedToolSteps.add(LearnedStep("gui_scroll", "down"))
+                if (vdActive && VirtualDisplayController.isActive()) VirtualDisplayController.scroll("down") else service.scroll("down")
+                history.add("scroll(down)")
+                pushState(logEntry = "⚡ [${dec.modelUsed} · ${dec.latencyMs}ms | conf=$confPct%] scroll(down)")
+                delay(500L)
+                return TurboDecisionOut(decTok, scrolled = true, handledContinue = true)
+            }
+            dec.chosenOption == "scroll_up" -> {
+                recordedToolSteps.add(LearnedStep("gui_scroll", "up"))
+                if (vdActive && VirtualDisplayController.isActive()) VirtualDisplayController.scroll("up") else service.scroll("up")
+                history.add("scroll(up)")
+                pushState(logEntry = "⚡ [${dec.modelUsed} · ${dec.latencyMs}ms | conf=$confPct%] scroll(up)")
+                delay(500L)
+                return TurboDecisionOut(decTok, scrolled = true, handledContinue = true)
+            }
+            dec.chosenOption == "go_back" -> {
+                recordedToolSteps.add(LearnedStep("gui_back"))
+                if (vdActive && VirtualDisplayController.isActive()) VirtualDisplayController.pressBack() else service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+                history.add("back")
+                pushState(logEntry = "⚡ [${dec.modelUsed} · ${dec.latencyMs}ms | conf=$confPct%] back")
+                delay(700L)
+                return TurboDecisionOut(decTok, handledContinue = true)
+            }
+        }
+        return TurboDecisionOut(decTok)
+    }
+
     private fun estimateRunCostUsd(
         modelName: String,
         mainIn: Int,
@@ -2144,14 +1913,15 @@ object AgentOrchestrator {
         }
     }
 
-    private fun finishWithAnswer(
+    internal fun finishWithAnswer(
         context: Context,
         prefs: AgentPreferences,
         badge: String,
         answer: String,
         logEntry: String,
         anchorIndex: Int = -1,
-        snapshot: ScreenSnapshot? = null
+        snapshot: ScreenSnapshot? = null,
+        allowFloatingCard: Boolean = true
     ) {
         val cur = _state.value
         val ts = timeFmt.format(Date())
@@ -2177,7 +1947,7 @@ object AgentOrchestrator {
             TtsSpeaker.speak(context, answer)
         }
         // Freedive Phase 2 — Smart floating answer card (draggable + avoids anchor & keyboard + follow-up)
-        if (prefs.showFloatingAnswerCard && answer.isNotBlank() && !badge.startsWith("❌") &&
+        if (allowFloatingCard && prefs.showFloatingAnswerCard && answer.isNotBlank() && !badge.startsWith("❌") &&
             !InkOverlayController.isShowing()
         ) {
             FloatingAnswerOverlay.showForAnswer(
@@ -2220,7 +1990,7 @@ object AgentOrchestrator {
                 nm.createNotificationChannel(channel)
             }
             val notif = NotificationCompat.Builder(context, channelId)
-                .setSmallIcon(android.R.drawable.checkbox_on_background)
+                .setSmallIcon(R.drawable.ic_stat_skydive)
                 .setContentTitle("✅ LocalSkydive أنهى المهمة · $titleBadge")
                 .setContentText(body.take(140))
                 .setStyle(NotificationCompat.BigTextStyle().bigText(body))
@@ -2238,7 +2008,7 @@ object AgentOrchestrator {
         }
     }
 
-    private fun pushState(
+    internal fun pushState(
         isRunning: Boolean? = null,
         command: String? = null,
         badge: String? = null,
@@ -2250,7 +2020,8 @@ object AgentOrchestrator {
         val cur = _state.value
         val ts = timeFmt.format(Date())
         val updatedLogs = if (logEntry != null) {
-            (listOf("[$ts] $logEntry") + cur.logs).take(120)
+            val line = RunJournal.appendLog(ts, logEntry)
+            (listOf(line) + cur.logs).take(120)
         } else {
             cur.logs
         }
@@ -2260,6 +2031,7 @@ object AgentOrchestrator {
             cur.chatHistory
         }
         val nextRunning = isRunning ?: cur.isRunning
+        RunJournal.onRunningChanged(nextRunning)
         val nextRunState = runState ?: when {
             !nextRunning -> AgentRunState.IDLE
             cur.runState == AgentRunState.PAUSED -> AgentRunState.PAUSED
@@ -2279,8 +2051,7 @@ object AgentOrchestrator {
     private val removalSuccessPhrases = listOf(
         "تمت الازاله", "تمت ازاله", "تم الازاله", "تم ازاله",
         "تم حذف الصديق", "تمت ازاله الصديق", "تم حذف الصداقه", "تم الغاء الصداقه", "تم الحذف",
-        "removed friend", "friend removed", "removed from friends", "no longer friends",
-        "unfriended", "unfriend successful"
+        "removed friend", "friend removed", "removed from friends", "no longer friends"
     )
 
     /**
@@ -2375,8 +2146,8 @@ object AgentOrchestrator {
     }
 
     /**
-     * Returns the UI element that actually lies under a raw tap point for the live Snapchat tap
-     * guard: if ANY labeled element covers the point the point counts as labeled (navigation tap),
+     * Returns the UI element that actually lies under a raw tap point for the live tap guard:
+     * if ANY labeled element covers the point the point counts as labeled (navigation tap),
      * otherwise the smallest element covering the point is returned (e.g. an unlabeled / obfuscated
      * node the model may only tap with a visual-verification reason). Null when nothing lies under
      * the point.
@@ -2414,13 +2185,20 @@ object AgentOrchestrator {
         }
     }
 
-    private class GuiLoopState(
+    internal class GuiLoopState(
         val appCtx: Context,
         val prefs: AgentPreferences,
         val service: SkydiveAccessibilityService,
         val vdActive: Boolean,
         val allowCallControls: Boolean,
         val goalIsRemoveFriend: Boolean,
+        val goalIsDrawing: Boolean = false,
+        val drawingEraseRequested: Boolean = false,
+        val drawingInkDefault: Boolean = false,
+        val canvasRouteRequested: Boolean = false,
+        val canvasStylusUnavailable: Boolean = false,
+        val inkStyle: InkStyle = InkStyle.DEFAULT,
+        val penSettingsToggleCounts: MutableMap<String, Int> = mutableMapOf(),
         val history: MutableList<String>,
         val recentTapKeys: ArrayDeque<String>,
         val actionHistory: MutableList<ScreenVerifier.ActionRecord>,
@@ -2429,6 +2207,7 @@ object AgentOrchestrator {
         val screenTurnedOff: AtomicBoolean = AtomicBoolean(false),
         var lastActionFeedback: String = "",
         var lastTapProducedNoChange: Boolean = false,
+        var lastVerifyChanged: Boolean = false,
         var pendingZoomRegion: FloatArray? = null,
         var lastZoomReason: String = "",
         var skipNextScreenshot: Boolean = false,
@@ -2437,13 +2216,16 @@ object AgentOrchestrator {
         var resetStagnationRequested: Boolean = false,
         var skipStagnationOnce: Boolean = false,
         var consecutiveReobserves: Int = 0,
-        // v2.1.0 TurnVerifier + Post-Action Summary state
         val stepSummaries: MutableList<String> = mutableListOf(),
         var currentStep: Int = 0,
         var verifiedActions: Int = 0,
         var noEffectActions: Int = 0,
         var abortRunRequested: Boolean = false,
-        var reviewInteractionBaseline: Long = -1L
+        var reviewInteractionBaseline: Long = -1L,
+        var canvasAutoDrawBlocked: Boolean = false,
+        var switchToInkPending: Boolean = false,
+        var inkSwitchRejects: Int = 0,
+        var inkDefaultRejects: Int = 0
     )
 
     private fun captureSnapshotFor(service: SkydiveAccessibilityService, vdActive: Boolean): ScreenSnapshot =
@@ -2604,7 +2386,7 @@ object AgentOrchestrator {
         else -> null
     }
 
-    private suspend fun verifyScreenChangeImpl(
+    internal suspend fun verifyScreenChangeImpl(
         state: GuiLoopState,
         beforeSnap: ScreenSnapshot,
         beforeView: ScreenVerifier.SnapshotView,
@@ -2617,8 +2399,14 @@ object AgentOrchestrator {
         tapY: Int = -1,
         allowSelfHeal: Boolean = false,
         settleMs: Long = 440L,
-        learnedStep: LearnedStep? = null
+        learnedStep: LearnedStep? = null,
+        beforePixelThumb: PixelVerifier.Thumb? = null,
+        pixelRegion: PixelVerifier.DrawRegion? = null,
+        executedDrawStrokes: Int = 0,
+        drawAttempts: Int = 0
     ) {
+        state.lastVerifyChanged = false
+        RunTrace.noteActionFromVerify(actionKind, actionDesc, targetElement, tapX, tapY)
         delay(settleMs)
         if (SafetyGuard.isCancelled()) return
         if (!state.prefs.actionVerificationEnabled) {
@@ -2629,8 +2417,32 @@ object AgentOrchestrator {
         val afterSnap = captureSnapshotFor(state.service, state.vdActive)
         val afterView = snapshotToVerifierView(afterSnap)
         val diff = ScreenVerifier.computeChangeScore(beforeView, afterView)
+        RunTrace.noteDiff(diff.score, diff.changed, diff.addedLabels, diff.removedLabels, diff.summary)
+
+        if (!diff.changed && beforePixelThumb != null && !state.vdActive && PixelVerifier.isDrawingGesture(actionKind)) {
+            val afterThumb = state.service.captureVerificationThumb(beforePixelThumb.width, beforePixelThumb.height)
+            val regionThumb = pixelRegion?.thumb
+            val cmp = if (afterThumb != null && regionThumb != null) {
+                PixelVerifier.compare(beforePixelThumb, afterThumb, region = regionThumb)
+            } else null
+            if (PixelVerifier.drawingConfirmed(cmp) && cmp != null) {
+                state.lastVerifyChanged = true
+                state.lastTapProducedNoChange = false
+                state.lastActionFeedback = "✅ Pixel change ${cmp.percentText()}% — drawing stroke applied"
+                state.history.add("🖌️ ${state.lastActionFeedback}")
+                pushState(logEntry = "🖌️ [PixelVerify] ${cmp.percentText()}% (${cmp.insideOutsideText()})")
+                return
+            } else {
+                val tinyTrace = cmp != null && cmp.changedPixels > 0
+                val bboxNote = cmp?.insideOutsideText() ?: "no pixel diff"
+                DrawingFlowCoordinator.noteCanvasDrawNoBenefit(
+                    state, beforeView.packageName, actionDesc, bboxNote, tinyTrace, executedDrawStrokes, drawAttempts
+                )
+            }
+        }
 
         if (diff.changed) {
+            state.lastVerifyChanged = true
             if (learnedStep != null) state.recordedToolSteps.add(learnedStep)
             state.lastTapProducedNoChange = false
             state.lastActionFeedback = "✅ ${diff.summary}"
@@ -3450,12 +3262,12 @@ object AgentOrchestrator {
         state: GuiLoopState,
         action: VlmAction,
         snapshot: ScreenSnapshot
-    ): StepReviewGate {
+    ): Pair<StepReviewGate, VlmAction> {
         val kind = StepReviewPolicy.kindOf(action)
-        if (kind.isBlank()) return StepReviewGate.PROCEED
+        if (kind.isBlank()) return StepReviewGate.PROCEED to action
         val mode = StepReviewPolicy.normalizeMode(state.prefs.stepReviewMode)
         val detail = StepReviewPolicy.detailOf(action)
-        if (!StepReviewPolicy.requiresReview(mode, kind, detail)) return StepReviewGate.PROCEED
+        if (!StepReviewPolicy.requiresReview(mode, kind, detail)) return StepReviewGate.PROCEED to action
 
         val element = reviewTargetElement(action, snapshot)
         val explicitLabel = if (kind == "tap_element" || kind == "tap" || kind == "long_press") detail else ""
@@ -3469,7 +3281,7 @@ object AgentOrchestrator {
             badge = "🛡️ Step review",
             logEntry = "🛡️ Review before executing: $description" +
                 (if (target.label.isNotBlank()) " · target: \"${target.label}\"" else "") +
-                " (${if (mode == StepReviewMode.STRICT) "STRICT" else "QUICK"})"
+                " (${mode.name})"
         )
         val outcome = StepReviewOverlay.awaitDecision(
             appCtx = state.appCtx,
@@ -3488,18 +3300,22 @@ object AgentOrchestrator {
         return when (outcome.decision) {
             StepReviewOverlay.Decision.APPROVED -> {
                 val fresh = captureSnapshotFor(state.service, state.vdActive)
-                val current = StepReviewPolicy.findCurrentTarget(target, fresh, targetIndex)
-                val changed = StepReviewPolicy.targetChanged(target, current)
-                if (changed != StepReviewInvalidation.NONE) {
+                val check = StepReviewPolicy.checkFreshness(target, fresh, targetIndex)
+                if (!check.allowsExecution) {
+                    val reason = StepReviewPolicy.freshnessMessage(check.verdict)
                     pushState(
                         runState = AgentRunState.RUNNING,
                         badge = "⏹️ Approval cancelled",
-                        logEntry = "🛡️ Auto-invalidated approval before execution: ${StepReviewPolicy.invalidationMessage(changed)}"
+                        logEntry = "🛡️ Auto-invalidated approval before execution: $reason"
                     )
                     state.history.add(
-                        "⚠️ Step review approval discarded before execution (${changed.name}): NOT executed. Re-read the screen."
+                        "⚠️ Step review approval discarded before execution (${check.verdict.name}): NOT executed. Re-read the screen."
                     )
-                    return StepReviewGate.RETRY
+                    return StepReviewGate.RETRY to action
+                }
+                val retargeted = StepReviewPolicy.retargetActionAfterReview(action, check)
+                if (check.verdict == StepReviewFreshness.MOVED) {
+                    pushState(logEntry = "🎯 Step review: target moved — retargeted to new position")
                 }
                 state.userTouchedDuringRun.set(false)
                 state.reviewInteractionBaseline = state.service.interactionGeneration
@@ -3508,7 +3324,7 @@ object AgentOrchestrator {
                     badge = "✅ Allowed once — executing",
                     logEntry = "✅ Allow once: $description"
                 )
-                StepReviewGate.PROCEED
+                StepReviewGate.PROCEED to retargeted
             }
             StepReviewOverlay.Decision.INVALIDATED -> {
                 val msg = StepReviewPolicy.invalidationMessage(outcome.invalidation)
@@ -3520,7 +3336,7 @@ object AgentOrchestrator {
                 state.history.add(
                     "⚠️ Step review auto-invalidated (${outcome.invalidation.name}): NOT executed — $msg. Re-read the fresh screen."
                 )
-                StepReviewGate.RETRY
+                StepReviewGate.RETRY to action
             }
             StepReviewOverlay.Decision.REJECTED -> {
                 finishWithAnswer(
@@ -3530,7 +3346,7 @@ object AgentOrchestrator {
                     answer = "Execution stopped because you denied step: $description",
                     logEntry = "⛔ User denied step: $description — stopped"
                 )
-                StepReviewGate.REJECTED
+                StepReviewGate.REJECTED to action
             }
             StepReviewOverlay.Decision.UNAVAILABLE -> {
                 finishWithAnswer(
@@ -3540,7 +3356,7 @@ object AgentOrchestrator {
                     answer = "Could not display step review overlay (missing Overlay/Accessibility permission) — cancelled: $description",
                     logEntry = "⚠️ Could not display step review overlay ($kind: $description) — stopped"
                 )
-                StepReviewGate.REJECTED
+                StepReviewGate.REJECTED to action
             }
         }
     }
@@ -3564,188 +3380,448 @@ object AgentOrchestrator {
         return null
     }
 
-    private suspend fun handleDrawInkAction(
-        appCtx: Context,
-        state: GuiLoopState,
-        action: VlmAction.DrawInk,
+    private suspend fun dispatchDrawVlmAction(
+        loopState: GuiLoopState,
+        action: VlmAction,
         snapshot: ScreenSnapshot,
-        timingStr: String,
+        snapView: ScreenVerifier.SnapshotView,
+        screenFp: String,
+        timingStr: String
+    ): Boolean = when (action) {
+        is VlmAction.DrawPath -> DrawingFlowCoordinator.handleDrawStrokesAction(
+            loopState, "draw_path", listOf(action.points), action.durationMs,
+            "draw_path(${action.rawSpec}) ${action.reason}", screenFp,
+            "$screenFp|draw_path_${action.rawSpec}", snapshot, snapView, timingStr
+        )
+        is VlmAction.DrawPaths -> DrawingFlowCoordinator.handleDrawStrokesAction(
+            loopState, "draw_paths", action.paths, action.durationMs,
+            "draw_paths(${action.rawSpec}) ${action.reason}", screenFp,
+            "$screenFp|draw_paths_${action.rawSpec}", snapshot, snapView, timingStr
+        )
+        is VlmAction.DrawShape -> DrawingFlowCoordinator.handleDrawStrokesAction(
+            loopState, "draw_shape", action.paths, action.durationMs,
+            "draw_shape(${action.rawSpec}) ${action.reason}", screenFp,
+            "$screenFp|draw_shape_${action.rawSpec}", snapshot, snapView, timingStr
+        )
+        else -> false
+    }
+
+    private suspend fun tryReplayDecisionCacheIfEligible(
+        appCtx: Context,
+        userGoal: String,
+        loopState: GuiLoopState,
+        snapshot: ScreenSnapshot,
+        snapView: ScreenVerifier.SnapshotView,
+        screenFp: String,
+        preActionGen: Long,
+        preActionWinGen: Long,
+        tag: String,
+        skipByGuard: Boolean,
+        onMention: (String, String) -> Unit,
         onLogRunTotals: () -> Unit
+    ): Boolean? {
+        if (skipByGuard || snapshot.packageName == appCtx.packageName || loopState.lastTapProducedNoChange) return null
+        if (!DecisionCachePolicy.isCacheableGoal(userGoal)) return null
+        val goalKey = DecisionCachePolicy.normalizeGoalKey(userGoal)
+        val cacheKey = DecisionCacheKey(snapshot.packageName, screenFp, goalKey)
+        val cached = DecisionCacheStore.lookup(appCtx, cacheKey) ?: return null
+        if (!DecisionCachePolicy.isCacheableAction(cached.actionKind, cached.targetLabel, cached.targetViewId)) {
+            DecisionCacheStore.recordFailure(appCtx, cacheKey)
+            return null
+        }
+        val replayAction: VlmAction = when (cached.actionKind) {
+            "tap_element" -> {
+                val unique = snapshot.elements.filter { el ->
+                    (cached.targetViewId.isNotBlank() && el.viewId == cached.targetViewId) ||
+                        (cached.targetLabel.isNotBlank() && el.displayLabel.equals(cached.targetLabel, ignoreCase = true))
+                }.singleOrNull()
+                if (unique == null) {
+                    DecisionCacheStore.recordFailure(appCtx, cacheKey)
+                    pushState(logEntry = "⚡ [DecisionCache] miss/evict — element missing or ambiguous (${cached.targetLabel.ifBlank { cached.targetViewId }})")
+                    return null
+                }
+                VlmAction.TapElement(
+                    index = unique.index,
+                    label = unique.displayLabel.ifBlank { cached.targetLabel },
+                    reason = "DecisionCache replay: ${unique.bestLogLabel}"
+                )
+            }
+            "scroll_to_text" -> VlmAction.ScrollToText(
+                query = cached.targetLabel, direction = "down", maxScrolls = 4,
+                reason = "DecisionCache replay: scroll to ${cached.targetLabel}"
+            )
+            else -> {
+                DecisionCacheStore.recordFailure(appCtx, cacheKey)
+                return null
+            }
+        }
+        pushState(logEntry = "⚡ [DecisionCache] hit ${cached.actionKind} (${cached.targetLabel.ifBlank { cached.targetViewId }}) · hits=${cached.hitCount}")
+        val shouldFinish = handleGuiActionImpl(
+            state = loopState, action = replayAction, snapshot = snapshot, snapView = snapView,
+            screenFp = screenFp, preActionGen = preActionGen, preActionWinGen = preActionWinGen,
+            tag = tag, vlmTotalMs = 0L, timingStr = "cache",
+            onMention = onMention, onLogRunTotals = onLogRunTotals
+        )
+        if (!loopState.lastVerifyChanged) {
+            DecisionCacheStore.recordFailure(appCtx, cacheKey)
+            pushState(logEntry = "⚡ [DecisionCache] evicted after unverified/aborted replay (${cacheKey.packageName})")
+        }
+        return shouldFinish
+    }
+
+    private fun updateDecisionCacheOutcome(
+        appCtx: Context,
+        userGoal: String,
+        action: VlmAction,
+        snapshot: ScreenSnapshot,
+        screenFp: String,
+        verifiedChanged: Boolean,
+        fromDecisionCache: Boolean,
+        cacheKeyOverride: DecisionCacheKey?
     ) {
-        if (action.canvas) {
-            drawInkOnCanvas(appCtx, state, action, snapshot, timingStr, onLogRunTotals)
+        if (!DecisionCachePolicy.isCacheableGoal(userGoal)) return
+        val key = cacheKeyOverride ?: DecisionCacheKey(
+            packageName = snapshot.packageName,
+            screenFingerprint = screenFp,
+            normalizedGoalKey = DecisionCachePolicy.normalizeGoalKey(userGoal)
+        )
+        if (!verifiedChanged) {
+            if (fromDecisionCache) {
+                DecisionCacheStore.recordFailure(appCtx, key)
+                pushState(logEntry = "⚡ [DecisionCache] evicted after unverified/no-change replay (${key.packageName})")
+            }
             return
         }
-        val drawing = action.drawing
-        val strokeCount = drawing.strokeCount
-        val pointCount = drawing.pointCount
-        if (state.vdActive) {
-            onLogRunTotals()
-            finishWithAnswer(
-                appCtx, state.prefs,
-                badge = "⚠️ Ink not supported",
-                answer = "Floating ink overlay is not supported on Virtual Display — use the main screen.",
-                logEntry = "⚠️ [$timingStr] draw_ink on VirtualDisplay — rejected"
+        val decision = when (action) {
+            is VlmAction.TapElement -> {
+                val el = snapshot.findByIndex(action.index)
+                CachedDecision(
+                    actionKind = "tap_element",
+                    targetLabel = el?.displayLabel?.ifBlank { action.label } ?: action.label,
+                    targetViewId = el?.viewId.orEmpty(),
+                    targetIndexHint = action.index
+                )
+            }
+            is VlmAction.ScrollToText -> CachedDecision(
+                actionKind = "scroll_to_text",
+                targetLabel = action.query,
+                targetViewId = "",
+                targetIndexHint = -1
             )
-            return
+            else -> return
         }
-        val shown = InkOverlayController.show(appCtx, drawing)
-        onLogRunTotals()
-        if (shown) {
-            finishWithAnswer(
-                appCtx, state.prefs,
-                badge = "🎨 Ink · $strokeCount strokes",
-                answer = "Drew $strokeCount strokes ($pointCount points) on the floating ink page. Tap Save to export PNG to Pictures/LocalSkydive or Close to dismiss.",
-                logEntry = "🎨 [$timingStr] draw_ink: $strokeCount strokes · $pointCount pts (Pip Ink overlay)"
-            )
-        } else {
-            finishWithAnswer(
-                appCtx, state.prefs,
-                badge = "❌ Ink overlay failed",
-                answer = "Could not display floating ink page (Overlay or Accessibility unavailable).",
-                logEntry = "❌ [$timingStr] draw_ink: could not show floating ink page"
-            )
+        if (DecisionCachePolicy.isCacheableAction(decision.actionKind, decision.targetLabel, decision.targetViewId)) {
+            DecisionCacheStore.recordSuccess(appCtx, key, decision)
         }
     }
 
-    private suspend fun drawInkOnCanvas(
+    private data class SimpleToolOut(val skipNext: Boolean = false, val delayMs: Long = 0L)
+    private data class AuxToolOut(val skipNext: Boolean = false, val delayMs: Long = 0L, val updatedMemoryBlock: String? = null)
+    private data class WriteFileOut(
+        val scrolledSinceLastWrite: Boolean,
+        val consecutiveZeroNewLines: Int,
+        val resetStagnation: Boolean,
+        val skipNextScreenshot: Boolean,
+        val delayMs: Long = 0L,
+        val finished: Boolean = false
+    )
+    private data class PickItemsOut(
+        val createdLedger: TaskLedger? = null,
+        val userSelectionText: String = "",
+        val resetLoopState: Boolean = false,
+        val skipNextScreenshot: Boolean = false
+    )
+
+    private suspend fun handleSimpleOsToolAction(
         appCtx: Context,
-        state: GuiLoopState,
-        action: VlmAction.DrawInk,
-        snapshot: ScreenSnapshot,
+        prefs: AgentPreferences,
+        toolBox: AndroidToolBox,
+        loopState: GuiLoopState,
+        action: VlmAction,
+        goalIsRemoveFriend: Boolean,
+        vdActive: Boolean,
+        shizukuReady: Boolean,
+        tag: String,
+        vlmTotalMs: Long,
         timingStr: String,
-        onLogRunTotals: () -> Unit
-    ) {
-        val service = state.service
-        val drawing = action.drawing
-        val strokeCount = drawing.strokeCount
-        val appLabel = snapshot.packageName.substringAfterLast('.').ifBlank { "current app" }
-        fun abort(badge: String, answer: String, log: String) {
-            onLogRunTotals()
-            finishWithAnswer(appCtx, state.prefs, badge = badge, answer = answer, logEntry = "[$timingStr] $log")
+        history: MutableList<String>,
+        recordedToolSteps: MutableList<LearnedStep>
+    ): SimpleToolOut = when (action) {
+        is VlmAction.ListApps -> {
+            val res = toolBox.listInstalledApps(action.query)
+            history.add("Tool(list_apps '${action.query}') => ${res.output.take(1500)}")
+            pushState(logEntry = "🧰 [$timingStr] list_apps('${action.query}')")
+            SimpleToolOut(skipNext = true)
         }
-        if (state.vdActive) {
-            abort(
-                "⚠️ Canvas ink not supported",
-                "Drawing inside an app canvas is not supported on Virtual Display — use the main screen.",
-                "⚠️ draw_ink(canvas) on VirtualDisplay — rejected"
-            )
-            return
-        }
-        if (snapshot.imeVisible) {
-            abort(
-                "⏹️ Keyboard open",
-                "Stopped before drawing: the keyboard is covering the canvas area — close it and retry.",
-                "⏹️ draw_ink(canvas): keyboard visible before start — stopped"
-            )
-            return
-        }
-        val area = InkOverlayController.resolveCanvasArea(service, snapshot, action.canvasRect)
-        if (area == null) {
-            abort(
-                "⚠️ No visible canvas area",
-                "Could not find a large enough unobstructed drawing area — open a canvas and try again.",
-                "⚠️ draw_ink(canvas): invalid canvas area (req=${action.canvasRect})"
-            )
-            return
-        }
-        val initialProbe = InkOverlayController.probeCanvasWindow(service, area)
-        val baseline = InkCanvasBaseline(snapshot.packageName, initialProbe.windowId)
-        val initialStop = inkCanvasStop(baseline, initialProbe, area)
-        if (initialStop != InkCanvasStop.NONE) {
-            abort(
-                "⏹️ Canvas not ready",
-                "Stopped before drawing: ${inkCanvasStopMessage(initialStop)}.",
-                "⏹️ draw_ink(canvas): initial probe failed (${initialStop.name})"
-            )
-            return
-        }
-        InkOverlayController.clear()
-        val page = RectF(area.left.toFloat(), area.top.toFloat(), area.right.toFloat(), area.bottom.toFloat())
-        val lines = drawing.strokes.map { InkLine(it, page) }
-        val slop = ViewConfiguration.get(appCtx).scaledTouchSlop * 1.5f
-        if (lines.any { !it.movesPast(slop) }) {
-            abort(
-                "⚠️ Strokes too short",
-                "Rejected: one or more strokes are too short and could be treated as taps.",
-                "⚠️ draw_ink(canvas): stroke shorter than touch slop — rejected"
-            )
-            return
-        }
-        pushState(
-            runState = AgentRunState.WAITING_APPROVAL,
-            badge = "🖌️ Canvas approval ($strokeCount strokes)",
-            logEntry = "🖌️ [$timingStr] draw_ink(canvas): awaiting approval for $strokeCount strokes on $appLabel"
-        )
-        val decision = InkOverlayController.awaitCanvasApproval(appCtx, strokeCount, appLabel) {
-            inkCanvasStop(baseline, InkOverlayController.probeCanvasWindow(service, area), area)
-        }
-        if (decision != InkOverlayController.InkApprovalDecision.APPROVED) {
-            when (decision) {
-                InkOverlayController.InkApprovalDecision.REJECTED ->
-                    abort("⛔ Drawing cancelled", "Drawing cancelled — no strokes were sent.", "⛔ User rejected $strokeCount strokes on $appLabel")
-                InkOverlayController.InkApprovalDecision.INVALIDATED ->
-                    abort("⏹️ Approval expired", "Drawing approval was automatically cancelled (window/app changed, keyboard opened, or 25s timeout).", "⏹️ Canvas approval invalidated")
-                else ->
-                    abort("⚠️ Approval unavailable", "Could not display drawing approval bar — no strokes were sent.", "⚠️ Canvas approval overlay unavailable")
+        is VlmAction.OpenApp -> {
+            val res = if (vdActive && VirtualDisplayController.isActive()) {
+                VirtualDisplayController.launchApp(appCtx, action.appName)
+            } else {
+                toolBox.openApp(action.appName)
             }
-            return
-        }
-        val approvedStop = inkCanvasStop(baseline, InkOverlayController.probeCanvasWindow(service, area), area)
-        if (approvedStop != InkCanvasStop.NONE) {
-            abort("⏹️ Stopped before drawing", "Stopped before first stroke: ${inkCanvasStopMessage(approvedStop)}.", "⏹️ Post-approval probe failed (${approvedStop.name})")
-            return
-        }
-        pushState(
-            runState = AgentRunState.RUNNING,
-            badge = "🖌️ Drawing… (0/$strokeCount)",
-            logEntry = "🖌️ [$timingStr] draw_ink(canvas): starting $strokeCount strokes on $appLabel"
-        )
-        state.userTouchedDuringRun.set(false)
-        state.reviewInteractionBaseline = service.interactionGeneration
-        var drawn = 0
-        var stop = InkCanvasStop.NONE
-        var dispatchFailed = false
-        for (line in lines) {
-            if (SafetyGuard.isCancelled()) break
-            val probe = InkOverlayController.probeCanvasWindow(service, area)
-            stop = inkCanvasStop(baseline, probe, area)
-            if (stop != InkCanvasStop.NONE) break
-            val ok = service.inkStrokePath(line.path, line.gestureDuration)
-            if (!ok) {
-                dispatchFailed = true
-                break
+            if (res.ok) {
+                recordedToolSteps.add(LearnedStep("open_app", action.appName))
+                loopState.lastActionFeedback = "Opened app '${action.appName}'."
             }
-            drawn++
-            pushState(badge = "🖌️ Drawing… ($drawn/$strokeCount)")
-            delay(90L)
+            history.add("Tool(open_app '${action.appName}') => ${res.output}")
+            pushState(isRunning = true, badge = "$tag · ${vlmTotalMs}ms", answer = res.output, logEntry = "🚀 [$timingStr] open_app: ${res.output}")
+            SimpleToolOut(delayMs = if (res.openedExternalScreen) 900L else 0L)
         }
-        onLogRunTotals()
-        when {
-            dispatchFailed -> finishWithAnswer(
-                appCtx, state.prefs,
-                badge = "⚠️ Stroke failed",
-                answer = "Gesture dispatch failed after $drawn of $strokeCount strokes.",
-                logEntry = "⚠️ [$timingStr] draw_ink(canvas): dispatch failed at $drawn/$strokeCount"
+        is VlmAction.GetAppInfo -> {
+            val res = toolBox.getAppInfo(action.appName)
+            if (res.ok) recordedToolSteps.add(LearnedStep("get_app_info", action.appName))
+            history.add("Tool(get_app_info '${action.appName}') => ${res.output}")
+            pushState(logEntry = "🧰 [$timingStr] get_app_info: ${res.output}")
+            SimpleToolOut(skipNext = true)
+        }
+        is VlmAction.GetDeviceInfo -> {
+            val res = toolBox.getDeviceInfo()
+            recordedToolSteps.add(LearnedStep("get_device_info"))
+            history.add("Tool(get_device_info) => ${res.output}")
+            pushState(logEntry = "🧰 [$timingStr] get_device_info fetched")
+            SimpleToolOut(skipNext = true)
+        }
+        is VlmAction.OpenUri -> {
+            val d = handleOpenUriAction(action, goalIsRemoveFriend, vdActive, prefs, toolBox, timingStr, history, recordedToolSteps)
+            SimpleToolOut(delayMs = d)
+        }
+        is VlmAction.OpenSettings -> {
+            val res = toolBox.openSettings(action.section)
+            if (res.ok) recordedToolSteps.add(LearnedStep("open_settings", action.section))
+            history.add("Tool(open_settings '${action.section}') => ${res.output}")
+            pushState(logEntry = "⚙️ [$timingStr] open_settings: ${res.output}")
+            SimpleToolOut(delayMs = if (res.openedExternalScreen) 800L else 0L)
+        }
+        is VlmAction.MediaControl -> {
+            val res = toolBox.mediaControl(action.command)
+            if (res.ok) recordedToolSteps.add(LearnedStep("media_control", action.command))
+            history.add("Tool(media_control '${action.command}') => ${res.output}")
+            pushState(logEntry = "🎵 [$timingStr] media: ${res.output}")
+            SimpleToolOut(skipNext = true)
+        }
+        is VlmAction.Clipboard -> {
+            val res = toolBox.clipboard(action.op, action.text)
+            history.add("Tool(clipboard '${action.op}') => ${res.output}")
+            pushState(logEntry = "📋 [$timingStr] clipboard: ${res.output.take(80)}")
+            SimpleToolOut(skipNext = true)
+        }
+        is VlmAction.ReadFile -> {
+            val res = toolBox.readFile(action.filename)
+            history.add("Tool(read_file '${action.filename}') => ${res.output}")
+            pushState(logEntry = "📄 [$timingStr] read_file: ${action.filename}")
+            SimpleToolOut(skipNext = true)
+        }
+        is VlmAction.ShizukuShell -> {
+            SimpleToolOut(skipNext = handleShizukuShellAction(action, shizukuReady, timingStr, history, recordedToolSteps))
+        }
+        else -> SimpleToolOut()
+    }
+
+    private suspend fun handleWriteFileAction(
+        appCtx: Context,
+        prefs: AgentPreferences,
+        toolBox: AndroidToolBox,
+        service: SkydiveAccessibilityService,
+        action: VlmAction.WriteFile,
+        timingStr: String,
+        history: MutableList<String>,
+        filesStartedThisRun: MutableSet<String>,
+        scrolledIn: Boolean,
+        zeroLinesIn: Int,
+        onSavePlaybook: (String) -> Unit,
+        onLogTotals: () -> Unit
+    ): WriteFileOut {
+        var scrolled = scrolledIn
+        var zeroLines = zeroLinesIn
+        val fileKey = action.filename.trim().lowercase()
+        val effectiveAppend = !filesStartedThisRun.add(fileKey)
+        if (effectiveAppend && !scrolled) {
+            service.scroll("down", distanceFraction = 0.42f, durationMs = 680L)
+            scrolled = true
+            history.add("auto_scroll(down) before next write")
+            pushState(logEntry = "↕️ Auto-scrolling down before reading the next page...")
+            return WriteFileOut(scrolled, zeroLines, false, skipNextScreenshot = false, delayMs = 550L)
+        }
+        val res = toolBox.writeFile(action.filename, action.content, effectiveAppend)
+        val zeroAdded = res.ok && effectiveAppend && scrolled &&
+            res.output.contains("(+0 new,") && !res.output.contains(", 0 dupes skipped")
+        var resetStag = false
+        if (zeroAdded) zeroLines++ else if (res.ok) { zeroLines = 0; resetStag = true }
+        if (res.ok) scrolled = false
+        history.add("Tool(write_file '${action.filename}' append=$effectiveAppend) => ${res.output}")
+        pushState(isRunning = true, badge = "💾 Saving File", answer = res.output, logEntry = "💾 [$timingStr] write_file: ${res.output}")
+        if (effectiveAppend && zeroLines >= 2) {
+            onSavePlaybook(res.output)
+            onLogTotals()
+            finishWithAnswer(
+                appCtx, prefs, badge = "💾 List Complete",
+                answer = "Full list saved without duplicates: ${res.output}",
+                logEntry = "✅ Reached end of list (0 new lines after scrolling) — save complete"
             )
-            stop != InkCanvasStop.NONE -> finishWithAnswer(
-                appCtx, state.prefs,
-                badge = "⏹️ Drawing stopped",
-                answer = "Stopped after $drawn/$strokeCount strokes: ${inkCanvasStopMessage(stop)}.",
-                logEntry = "⏹️ [$timingStr] draw_ink(canvas): stopped at $drawn/$strokeCount (${stop.name})"
-            )
-            SafetyGuard.isCancelled() -> finishWithAnswer(
-                appCtx, state.prefs,
-                badge = "🛑 Cancelled",
-                answer = "Drawing cancelled after $drawn/$strokeCount strokes.",
-                logEntry = "🛑 [$timingStr] draw_ink(canvas): cancelled at $drawn/$strokeCount"
-            )
-            else -> finishWithAnswer(
-                appCtx, state.prefs,
-                badge = "🖌️ Done · $drawn strokes",
-                answer = "Drew $drawn/$strokeCount strokes inside $appLabel.",
-                logEntry = "🖌️ [$timingStr] draw_ink(canvas): finished $drawn/$strokeCount strokes"
-            )
+            return WriteFileOut(scrolled, zeroLines, resetStag, skipNextScreenshot = true, finished = true)
+        }
+        return if (res.ok && action.scrollAfter.isNotBlank()) {
+            service.scroll(action.scrollAfter, distanceFraction = 0.44f, durationMs = 520L)
+            scrolled = true
+            history.add("scroll(${action.scrollAfter})")
+            pushState(logEntry = "↕️ Scrolling (${action.scrollAfter}) for next page...")
+            WriteFileOut(scrolled, zeroLines, resetStag, skipNextScreenshot = false, delayMs = 260L)
+        } else {
+            WriteFileOut(scrolled, zeroLines, resetStag, skipNextScreenshot = res.ok)
         }
     }
+
+    private suspend fun handlePickItemsAction(
+        appCtx: Context,
+        service: SkydiveAccessibilityService,
+        toolBox: AndroidToolBox,
+        loopState: GuiLoopState,
+        action: VlmAction.PickItems,
+        snapshot: ScreenSnapshot,
+        trimmed: String,
+        goalIsRemoveFriend: Boolean,
+        lastForeignPackage: String,
+        timingStr: String,
+        history: MutableList<String>,
+        ledger: TaskLedger?,
+        selectedTargetNames: MutableList<String>
+    ): PickItemsOut {
+        if (ledger != null && ledger.remaining.isNotEmpty()) {
+            val remText = ledger.remaining.joinToString(", ")
+            history.add("Tool(pick_items) => REJECTED: selected targets are already in Task Ledger. Remaining: [$remText]. Continue handling remaining targets.")
+            pushState(logEntry = "📒 Blocked repeat pick_items — ${ledger.remaining.size} target(s) remaining")
+            return PickItemsOut(skipNextScreenshot = true)
+        }
+        var resolvedLabel = action.sourceFile
+        var resolvedError = ""
+        val items: List<String> = if (action.sourceFile.isNotBlank()) {
+            val fileRes = toolBox.readFileLines(action.sourceFile)
+            if (fileRes.ok) {
+                resolvedLabel = fileRes.resolvedFilename
+                fileRes.lines
+            } else if (action.items.isNotEmpty()) {
+                action.items
+            } else {
+                resolvedError = fileRes.error
+                emptyList()
+            }
+        } else {
+            action.items
+        }
+        if (items.isEmpty()) {
+            val errMsg = resolvedError.ifBlank { "No items available to display in pick_items." }
+            history.add("Tool(pick_items '$resolvedLabel') => Error: $errMsg")
+            pushState(logEntry = "⚠️ [$timingStr] pick_items failed: $errMsg")
+            return PickItemsOut(skipNextScreenshot = true)
+        }
+        val title = action.title.ifBlank { "Select items" }
+        val confirmLabel = action.confirmLabel.ifBlank { "Confirm selection" }
+        pushState(isRunning = true, badge = "☑️ Waiting for selection (${items.size} items)...", logEntry = "☑️ [$timingStr] pick_items: showing ${items.size} items")
+        val pickRes = ItemPickerBridge.requestSelection(appCtx, PickerRequest(title, items, action.multiSelect, confirmLabel))
+        if (SafetyGuard.isCancelled()) return PickItemsOut()
+        loopState.userTouchedDuringRun.set(false)
+        loopState.consecutiveReobserves = 0
+        if (pickRes.cancelled || pickRes.selectedItems.isEmpty()) {
+            history.add("Tool(pick_items) => User cancelled or selected 0 items. Stop and confirm cancellation with {\"action\":\"done\",\"text\":\"...\"}.")
+            pushState(logEntry = "✖️ User cancelled selection")
+            return PickItemsOut(resetLoopState = true, skipNextScreenshot = true)
+        }
+        val chosenBlock = pickRes.selectedItems.mapIndexed { idx, item -> "${idx + 1}. $item" }.joinToString("\n")
+        selectedTargetNames.clear()
+        selectedTargetNames.addAll(pickRes.selectedItems)
+        val ledgerApp = when {
+            snapshot.packageName.isNotBlank() && snapshot.packageName != appCtx.packageName -> snapshot.packageName
+            lastForeignPackage.isNotBlank() -> lastForeignPackage
+            else -> SkillMemoryStore.detectAppHint(trimmed)
+        }
+        val ledgerType = SkillMemoryStore.detectTaskType(trimmed).ifBlank { if (goalIsRemoveFriend) "remove_friend" else "" }
+        val newLedger = TaskLedger(trimmed, ledgerType, ledgerApp, pickRes.selectedItems.toList(), emptyList(), "", System.currentTimeMillis())
+        TaskLedgerStore.save(appCtx, newLedger)
+        history.add("Task Ledger created: selected=[${pickRes.selectedItems.joinToString(", ")}], done=[], remaining=[${pickRes.selectedItems.joinToString(", ")}].")
+        history.add("Tool(pick_items) => User selected ${pickRes.selectedItems.size} item(s):\n$chosenBlock\nNow execute the user's requested action on ONLY these selected items.")
+        pushState(isRunning = true, badge = "✅ Selected ${pickRes.selectedItems.size}", logEntry = "☑️ User selected ${pickRes.selectedItems.size} item(s) | Task Ledger created")
+        for (attempt in 0 until 8) {
+            delay(150L)
+            val fg = service.resolveForegroundPackage()
+            if (fg.isNotBlank() && fg != appCtx.packageName) break
+        }
+        loopState.userTouchedDuringRun.set(false)
+        return PickItemsOut(newLedger, "Selected ${pickRes.selectedItems.size} item(s):\n$chosenBlock", resetLoopState = true, skipNextScreenshot = false)
+    }
+
+    private suspend fun handleAuxOsToolAction(
+        appCtx: Context,
+        toolBox: AndroidToolBox,
+        action: VlmAction,
+        trimmed: String,
+        lastForeignPackage: String,
+        timingStr: String,
+        history: MutableList<String>
+    ): AuxToolOut = when (action) {
+        is VlmAction.Remember -> {
+            val cat = try { MemoryCategory.valueOf(action.category.uppercase()) } catch (_: Exception) { MemoryCategory.GENERAL_FACT }
+            val entities = listOfNotNull(lastForeignPackage.takeIf { it.isNotBlank() }, action.subject.takeIf { it.isNotBlank() }, action.obj.takeIf { it.isNotBlank() })
+            if (action.fact.isNotBlank()) LongTermMemoryStore.rememberFact(appCtx, action.fact, cat, entities = entities)
+            if (action.subject.isNotBlank() && action.predicate.isNotBlank() && action.obj.isNotBlank()) {
+                LongTermMemoryStore.rememberRelation(appCtx, action.subject, action.predicate, action.obj)
+            }
+            val mem = LongTermMemoryStore.queryHybrid(appCtx, trimmed, lastForeignPackage, maxChars = 1100)
+            history.add("Tool(remember) => Saved to long-term memory graph.")
+            pushState(logEntry = "🕸️ [$timingStr] Saved memory: ${action.fact.ifBlank { "${action.subject}->${action.obj}" }}")
+            AuxToolOut(skipNext = true, updatedMemoryBlock = mem)
+        }
+        is VlmAction.Recall -> {
+            val q = action.query.ifBlank { trimmed }
+            val recalled = LongTermMemoryStore.queryHybrid(appCtx, q, lastForeignPackage, maxChars = 1400)
+            history.add("Tool(recall '$q') => ${recalled.ifBlank { "No matching memories found." }}")
+            pushState(logEntry = "🕸️ [$timingStr] recall('$q')")
+            AuxToolOut(skipNext = true)
+        }
+        is VlmAction.McpCall -> {
+            val res = ExternalMcpClient.callTool(appCtx, action.server, action.tool, action.arguments)
+            history.add("Tool(mcp_call ${action.server}/${action.tool}) => ${res.output}")
+            pushState(logEntry = "🔌 [$timingStr] MCP ${action.server}/${action.tool}: ${res.output.take(140)}")
+            AuxToolOut(skipNext = true)
+        }
+        is VlmAction.SetAlarm -> {
+            val res = toolBox.setAlarm(action.hour, action.minute, action.message)
+            history.add("Tool(set_alarm ${action.hour}:${action.minute}) => ${res.output}")
+            pushState(logEntry = "⏰ [$timingStr] ${res.output}")
+            AuxToolOut(delayMs = if (res.openedExternalScreen) 700L else 0L)
+        }
+        is VlmAction.SetTimer -> {
+            val res = toolBox.setTimer(action.seconds, action.message)
+            history.add("Tool(set_timer ${action.seconds}s) => ${res.output}")
+            pushState(logEntry = "⏱️ [$timingStr] ${res.output}")
+            AuxToolOut(delayMs = if (res.openedExternalScreen) 700L else 0L)
+        }
+        is VlmAction.CreateCalendarEvent -> {
+            val res = toolBox.createCalendarEvent(action.title, action.description, action.location, action.startMillis)
+            history.add("Tool(create_calendar_event) => ${res.output}")
+            pushState(logEntry = "📅 [$timingStr] ${res.output}")
+            AuxToolOut(delayMs = if (res.openedExternalScreen) 700L else 0L)
+        }
+        is VlmAction.GetNotifications -> {
+            val res = toolBox.getNotifications(filterPkg = action.filterPkg)
+            history.add("Tool(get_notifications) => ${res.output.take(1600)}")
+            pushState(logEntry = "🔔 [$timingStr] get_notifications(${action.filterPkg})")
+            AuxToolOut(skipNext = true)
+        }
+        else -> AuxToolOut()
+    }
+}
+
+/** Diagnostic line printed at run start: installed version, build time, and step review mode. */
+internal fun versionDiagnosticLine(
+    versionName: String,
+    versionCode: Long,
+    buildTime: String,
+    mode: StepReviewMode
+): String {
+    val modeLabel = when (mode) {
+        StepReviewMode.OFF -> "OFF (no review)"
+        StepReviewMode.QUICK -> "QUICK (mutating steps)"
+        StepReviewMode.STRICT -> "STRICT (every step)"
+    }
+    return "App v$versionName (build $versionCode) · built $buildTime · step review: $modeLabel"
 }

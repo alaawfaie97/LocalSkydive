@@ -1,5 +1,7 @@
 package com.localskydive.agent.mcp
 
+import com.localskydive.agent.R
+
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -57,7 +59,7 @@ class McpServerService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val notif = NotificationCompat.Builder(this, channelId)
-            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setSmallIcon(R.drawable.ic_stat_skydive)
             .setContentTitle("🔌 MCP Server Running")
             .setContentText(endpoint)
             .setOngoing(true)

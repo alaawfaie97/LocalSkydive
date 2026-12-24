@@ -6,6 +6,7 @@ import com.localskydive.agent.auth.ChatGptResponses
 import com.localskydive.agent.engine.StepReviewMode
 import com.localskydive.agent.engine.StepReviewPolicy
 import com.localskydive.agent.engine.ThinkingPolicy
+import com.localskydive.agent.ink.InkStyle
 import com.localskydive.agent.voice.GeminiTtsCatalog
 import java.security.SecureRandom
 
@@ -16,6 +17,22 @@ class AgentPreferences(context: Context) {
 
     init {
         migrateLegacySecrets()
+        migrateStepReviewMode()
+    }
+
+    /**
+     * One-time migration for `step_review_mode`:
+     *  - "strict" stays STRICT (explicitly enabled by the user).
+     *  - Any other legacy value (including old default "quick" or blank) becomes "off".
+     */
+    private fun migrateStepReviewMode() {
+        if (prefs.getBoolean(KEY_STEP_REVIEW_MIGRATED, false)) return
+        val legacyRaw = prefs.getString(KEY_STEP_REVIEW_MODE, null)
+        val migrated = StepReviewPolicy.migrateLegacyMode(legacyRaw)
+        prefs.edit()
+            .putString(KEY_STEP_REVIEW_MODE, migrated.id)
+            .putBoolean(KEY_STEP_REVIEW_MIGRATED, true)
+            .apply()
     }
 
     /** True when AndroidKeyStore AES-GCM encryption is active and no stored secrets are plaintext. */
@@ -361,7 +378,7 @@ class AgentPreferences(context: Context) {
         get() = prefs.getBoolean(KEY_SHOW_FLOATING_ANSWER, true)
         set(value) = prefs.edit().putBoolean(KEY_SHOW_FLOATING_ANSWER, value).apply()
 
-    /** Freedive Phase 3 — Step review mode: "quick" (default) or "strict". */
+    /** Freedive Phase 3 — Step review mode: "off" (default), "quick", or "strict". */
     var stepReviewMode: String
         get() = StepReviewPolicy.normalizeMode(prefs.getString(KEY_STEP_REVIEW_MODE, null)).id
         set(value) = prefs.edit()
@@ -371,8 +388,21 @@ class AgentPreferences(context: Context) {
     var stepReviewStrict: Boolean
         get() = stepReviewMode == StepReviewMode.STRICT.id
         set(value) {
-            stepReviewMode = if (value) StepReviewMode.STRICT.id else StepReviewMode.QUICK.id
+            stepReviewMode = if (value) StepReviewMode.STRICT.id else StepReviewMode.OFF.id
         }
+
+    /** Default drawing style for `draw_ink`: "default", "fine", or "bold". */
+    var inkStyleDefault: String
+        get() = InkStyle.fromId(prefs.getString(KEY_INK_STYLE_DEFAULT, null)).id
+        set(value) = prefs.edit().putString(KEY_INK_STYLE_DEFAULT, InkStyle.fromId(value).id).apply()
+
+    val inkStyleDefaultStyle: InkStyle
+        get() = InkStyle.fromId(inkStyleDefault)
+
+    /** Optional: route normal drawing commands to an external drawing canvas using Shizuku stylus gestures. */
+    var canvasStylusDrawEnabled: Boolean
+        get() = prefs.getBoolean(KEY_CANVAS_STYLUS_DRAW, false)
+        set(value) = prefs.edit().putBoolean(KEY_CANVAS_STYLUS_DRAW, value).apply()
 
     /** Freedive Phase 3 — Manual mode without model (chained offline commands, 0 tokens). */
     var manualModeWithoutModel: Boolean
@@ -523,6 +553,9 @@ class AgentPreferences(context: Context) {
         private const val KEY_LIVE_ANNOTATIONS = "live_annotations_enabled"
         private const val KEY_SHOW_FLOATING_ANSWER = "show_floating_answer_card"
         private const val KEY_STEP_REVIEW_MODE = "step_review_mode"
+        private const val KEY_STEP_REVIEW_MIGRATED = "step_review_mode_migrated_v2"
+        private const val KEY_INK_STYLE_DEFAULT = "ink_style_default"
+        private const val KEY_CANVAS_STYLUS_DRAW = "canvas_stylus_draw_enabled"
         private const val KEY_MANUAL_NO_MODEL = "manual_no_model_enabled"
         private const val KEY_KEEP_LISTENING = "keep_listening_after_task"
         private const val KEY_PLAN_WHILE_LISTENING = "plan_while_listening"

@@ -26,9 +26,12 @@ import kotlin.math.sin
  * وللتحقق من أن الضربة تتحرك أبعد من حدود اللمس (`movesPast`) فلا تتحول لنقرة/نقطة.
  */
 internal class InkLine(val stroke: InkStroke, page: RectF) {
-    private val unit = page.width() / 100f
-    private val nib = unit * (0.24f + 0.17f * stroke.width)
-    private val color = InkDrawing.COLORS[stroke.colorIndex.coerceIn(0, InkDrawing.COLORS.lastIndex)]
+    // v2.1.5 — spaceUnit: بكسل الوحدة المعيارية 0..100 (لحساب السمك/عدد العينات/المدة كما كانت)؛
+    // unit: بكسل وحدة الإحداثيات الفعلية للنمط (100 أو 1000 للدقيق) لتحويل النقاط فقط.
+    private val spaceUnit = page.width() / 100f
+    private val unit = page.width() / stroke.coordScale.toFloat()
+    private val nib = spaceUnit * InkDrawing.nibFactor(stroke.width, stroke.coordScale)
+    private val color = InkDrawing.colorAt(stroke.colorIndex)
     private val loop = stroke.closed
     val startX = page.left + stroke.points.first().x * unit
     val startY = page.top + stroke.points.first().y * unit
@@ -36,7 +39,7 @@ internal class InkLine(val stroke: InkStroke, page: RectF) {
     val endY = page.top + stroke.points.last().y * unit
     val path = Path().apply {
         moveTo(startX, startY)
-        stroke.trace { a, b, c, d, x, y ->
+        stroke.trace(stroke.coordScale) { a, b, c, d, x, y ->
             cubicTo(
                 page.left + a * unit, page.top + b * unit,
                 page.left + c * unit, page.top + d * unit,
@@ -46,13 +49,13 @@ internal class InkLine(val stroke: InkStroke, page: RectF) {
     }
     private val measure = PathMeasure(path, false)
     private val length = measure.length
-    private val count = (length / unit * 2.2f).roundToInt().coerceIn(20, 768)
+    private val count = (length / spaceUnit * 2.2f).roundToInt().coerceIn(20, 768)
     private val edges = FloatArray((count + 1) * 4)
     private val pos = FloatArray(2)
     private val tangent = FloatArray(2)
     private val outline = Path()
     private var drawn = -1f
-    val duration = (108 + length / unit * 5.2f + stroke.points.size * 8).toLong().coerceAtMost(1_680)
+    val duration = (108 + length / spaceUnit * 5.2f + stroke.points.size * 8).toLong().coerceAtMost(1_680)
     val gestureDuration = duration.coerceIn(145, 420)
 
     // Only sample a ribbon when its turn comes under the pen.
@@ -188,7 +191,7 @@ class InkOverlayView(
 
     private val ink = mutableListOf<InkLine>()
     internal val lines: List<InkLine> get() = ink
-    private val starts = LongArray(InkDrawing.MAX_STROKES)
+    private val starts = LongArray(InkStyle.MAX_STROKES_ANY)
     private val tip = FloatArray(2)
     private var index = 0
     private var progress = 0f
@@ -223,7 +226,7 @@ class InkOverlayView(
     }
 
     fun append(stroke: InkStroke): Boolean {
-        if (!streaming || ink.size >= InkDrawing.MAX_STROKES) return false
+        if (!streaming || ink.size >= InkStyle.MAX_STROKES_ANY) return false
         addLine(stroke)
         advance()
         return true

@@ -473,7 +473,7 @@ class OAuthAndResponsesProtocolTest {
         assertFalse(OAuthPkce.isVisibleSecret(""))
         assertFalse(OAuthPkce.isVisibleSecret("bad token"))
         assertFalse(OAuthPkce.isVisibleSecret("a".repeat(4097)))
-        assertTrue(OAuthPkce.isVisibleSecret("sk-or-v1-abc_DEF-123"))
+        assertTrue(OAuthPkce.isVisibleSecret("test-key-v1-abc_DEF-123"))
     }
 
     @Test
@@ -638,7 +638,7 @@ class OAuthAndResponsesProtocolTest {
 
     @Test
     fun openRouterKeyReply_validation_andDeleteUrlUsesSha256Hash() {
-        val key = "sk-or-v1-abcdef123456"
+        val key = "test-key-v1-abcdef123456"
         assertEquals(key, OpenRouterOAuth.parseKeyReply("""{"key":"$key"}"""))
         fun rejects(json: String): Boolean = try {
             OpenRouterOAuth.parseKeyReply(json)

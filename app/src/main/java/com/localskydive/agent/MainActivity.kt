@@ -51,7 +51,12 @@ import com.localskydive.agent.engine.LocalServerManager
 import com.localskydive.agent.engine.LocalVlmClient
 import com.localskydive.agent.engine.NanoAvailability
 import com.localskydive.agent.engine.NanoPolicy
+import com.localskydive.agent.engine.RunVideoRecorder
+import com.localskydive.agent.engine.StepReviewMode
+import com.localskydive.agent.engine.StepReviewPolicy
 import com.localskydive.agent.engine.ThinkingPolicy
+import com.localskydive.agent.ink.InkStyle
+import com.localskydive.agent.ui.MainActivityTraceHelper
 import com.localskydive.agent.live.LiveCallService
 import com.localskydive.agent.live.RealtimeCloseReason
 import com.localskydive.agent.live.RealtimeLiveController
@@ -171,6 +176,19 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val runVideoProjectionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val data = result.data
+        if (result.resultCode == Activity.RESULT_OK && data != null) {
+            RunVideoRecorder.arm(this, result.resultCode, data)
+            Toast.makeText(this, "Run screen recording armed for next run", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(this, "Screen recording permission declined", Toast.LENGTH_SHORT).show()
+        }
+        MainActivityTraceHelper.refreshRunTraceUi(this, binding) { ::binding.isInitialized }
+    }
+
     private val micPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -259,6 +277,9 @@ class MainActivity : AppCompatActivity() {
         refreshScreenReadingStatusUi()
         refreshAuthUi()
         refreshLiveUi()
+        refreshStepReviewUi()
+        refreshInkStyleUi()
+        MainActivityTraceHelper.refreshRunTraceUi(this, binding) { ::binding.isInitialized }
     }
 
     override fun onPause() {
@@ -807,6 +828,61 @@ class MainActivity : AppCompatActivity() {
 
         binding.switchActionVerification.setOnCheckedChangeListener { _, isChecked ->
             prefs.actionVerificationEnabled = isChecked
+        }
+
+        binding.btnStepReviewOff.setOnClickListener {
+            prefs.stepReviewMode = StepReviewMode.OFF.id
+            refreshStepReviewUi()
+        }
+        binding.btnStepReviewQuick.setOnClickListener {
+            prefs.stepReviewMode = StepReviewMode.QUICK.id
+            refreshStepReviewUi()
+        }
+        binding.btnStepReviewStrict.setOnClickListener {
+            prefs.stepReviewMode = StepReviewMode.STRICT.id
+            refreshStepReviewUi()
+        }
+
+        binding.btnInkStyleDefault.setOnClickListener {
+            prefs.inkStyleDefault = InkStyle.DEFAULT.id
+            refreshInkStyleUi()
+        }
+        binding.btnInkStyleFine.setOnClickListener {
+            prefs.inkStyleDefault = InkStyle.FINE.id
+            refreshInkStyleUi()
+        }
+        binding.btnInkStyleBold.setOnClickListener {
+            prefs.inkStyleDefault = InkStyle.BOLD.id
+            refreshInkStyleUi()
+        }
+
+        binding.switchCanvasStylusDraw.isChecked = prefs.canvasStylusDrawEnabled
+        binding.switchCanvasStylusDraw.setOnCheckedChangeListener { _, isChecked ->
+            prefs.canvasStylusDrawEnabled = isChecked
+        }
+
+        binding.btnRunVideoToggle.setOnClickListener {
+            if (RunVideoRecorder.isArmed()) {
+                RunVideoRecorder.disarm(this)
+                Toast.makeText(this, "Run screen recording disarmed", Toast.LENGTH_SHORT).show()
+                MainActivityTraceHelper.refreshRunTraceUi(this, binding) { ::binding.isInitialized }
+            } else {
+                val mpm = getSystemService(MediaProjectionManager::class.java)
+                if (mpm == null) {
+                    Toast.makeText(this, "Screen capture is unavailable on this device", Toast.LENGTH_SHORT).show()
+                } else {
+                    try {
+                        runVideoProjectionLauncher.launch(mpm.createScreenCaptureIntent())
+                    } catch (_: Exception) {
+                        Toast.makeText(this, "Could not request screen recording permission", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+        binding.btnRunTraceExport.setOnClickListener {
+            MainActivityTraceHelper.exportRunTraceZip(this, binding, { ::binding.isInitialized }) {
+                MainActivityTraceHelper.refreshRunTraceUi(this, binding) { ::binding.isInitialized }
+            }
         }
 
         binding.switchLiveAnnotations.setOnCheckedChangeListener { _, isChecked ->
@@ -2398,6 +2474,41 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {
             Toast.makeText(this, "Could not request screen sharing permission.", Toast.LENGTH_LONG).show()
         }
+    }
+
+    private fun refreshStepReviewUi() {
+        val mode = StepReviewPolicy.normalizeMode(prefs.stepReviewMode)
+        fun style(btn: androidx.appcompat.widget.AppCompatButton, selected: Boolean) {
+            btn.backgroundTintList = ColorStateList.valueOf(
+                ContextCompat.getColor(this, if (selected) R.color.accent_green else R.color.bg_input)
+            )
+            btn.setTextColor(
+                ContextCompat.getColor(this, if (selected) R.color.bg_primary else R.color.text_primary)
+            )
+        }
+        style(binding.btnStepReviewOff, mode == StepReviewMode.OFF)
+        style(binding.btnStepReviewQuick, mode == StepReviewMode.QUICK)
+        style(binding.btnStepReviewStrict, mode == StepReviewMode.STRICT)
+        binding.txtStepReviewModeStatus.text = when (mode) {
+            StepReviewMode.OFF -> "Current: Off (no step review prompts)"
+            StepReviewMode.QUICK -> "Current: Quick (review typing, drag, drawing, long press, delete keys)"
+            StepReviewMode.STRICT -> "Current: Strict (review every interactive step before executing)"
+        }
+    }
+
+    private fun refreshInkStyleUi() {
+        val style = prefs.inkStyleDefaultStyle
+        fun paint(btn: androidx.appcompat.widget.AppCompatButton, selected: Boolean) {
+            btn.backgroundTintList = ColorStateList.valueOf(
+                ContextCompat.getColor(this, if (selected) R.color.accent_green else R.color.bg_input)
+            )
+            btn.setTextColor(
+                ContextCompat.getColor(this, if (selected) R.color.bg_primary else R.color.text_primary)
+            )
+        }
+        paint(binding.btnInkStyleDefault, style == InkStyle.DEFAULT)
+        paint(binding.btnInkStyleFine, style == InkStyle.FINE)
+        paint(binding.btnInkStyleBold, style == InkStyle.BOLD)
     }
 
     companion object {

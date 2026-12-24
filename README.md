@@ -56,12 +56,22 @@
   - **Email Draft Card (`draft_email` / `EmailDraftOverlay`):** Plain-text draft card with **Copy** and **Open in mail app** (`mailto:` with empty recipient — never sends automatically).
 - **Control & Safety (`Pause/Resume`, `StepReview`, `Manual Mode`):**
   - **Pause / Resume (`AgentRunState.PAUSED`):** Suspend screenshots/planning/network mid-run from the floating bar or notification; resumes with a fresh screen capture.
-  - **Step Review (`StepReviewPolicy` + `StepReviewOverlay`):** `QUICK` (mutating actions) or `STRICT` (every interactive step) "Allow once" confirmation bar with 25-second timeout and automatic invalidation on window/target change.
+  - **Step Review (`StepReviewPolicy` + `StepReviewOverlay`):** Defaults to **OFF** (with one-time legacy migration); optional `QUICK` (mutating actions) or `STRICT` (every interactive step) "Allow once" confirmation bar with 25-second timeout, live target-movement recalibration (`MOVED` retargeting), and automatic invalidation on window change or disappearance.
   - **Offline Manual Mode (`ManualCommandParser` + `ManualSafetyGate`):** Chain up to 6 offline commands (`Tap`, `Type`, `Scroll until`, `Point to`) with `0` tokens and automatic stop on app/window change.
+  - **Main-Thread Gesture Safety (`SkydiveGesture.tapNoWait`):** Non-blocking dispatch helper to prevent `dispatchGesture` callback deadlocks on the main thread.
 - **Voice Continuity (`ContinuousVoiceSession` & `SpeculativePlanner`):**
   - **Keep Listening After Task** *(off by default)*: Automatically reopens the mic after verified completion and TTS playback, stopping on "stop listening", Stop button, 2-minute silence, OTP handoff, screen lock, or app switch.
   - **Plan While Listening** *(off by default)*: Text-only speculative first-step request after 240ms partial transcript stability.
-- **Live Streaming Ink (`ink/`):** `draw_ink` tool with optional SSE streaming preview onto a floating ink canvas (`InkOverlayView` + `InkOverlayController`), PNG export to `Pictures/LocalSkydive/` via `MediaStore`, and guarded drawing onto an open app canvas with explicit stroke-count approval and per-stroke window checks.
+- **Live Streaming Ink, Styles & Shizuku Stylus Drawing (`ink/`, `DrawingFlowCoordinator`, `CanvasStylusInjector`):**
+  - `draw_ink` styles (`InkStyle`: **Standard**, **Fine** with decimal coords/128 strokes/12 colors, and **Bold**) selectable per command or via Settings.
+  - Guarded external canvas drawing (`draw_path`, `draw_paths`, `draw_shape`, `draw_ink(target="canvas")`) with optional **Shizuku stylus injection** (`input stylus motionevent`), region-aware pixel verification (`PixelVerifier`), pre-draw diagnostics (`DrawDebugRecorder`), and automatic fallback to the floating ink page.
+- **Ground-Truth RunTrace & RunReport (`RunTrace`, `RunReport`, `RunVideoService`):**
+  - Per-step native screenshots, overlaid tap coordinates, UI trees, and diffs exported as a shareable ZIP (`FileProvider` + `Downloads/LocalSkydive/`), with automatic pruning of expired runs/exports and optional `MediaProjection` MP4 recording.
+- **Phase 1 Reliability & Privileged Tooling:**
+  - **Shizuku UserService (`ISkydiveShizukuService.aidl`, `SkydiveShizukuUserService`, `ShizukuCommandPolicy`):** Policy-validated shell commands with throttled auto-binding and privileged secondary UI hierarchy dumps.
+  - **Decision Caching (`DecisionCacheStore`):** Fingerprint-keyed LRU cache for safe navigation actions with strict safety exclusions and automatic eviction on miss/aborted/rejected replay.
+  - **Deterministic Flow & OCR Helpers:** `DeterministicFlowEngine` for structured guarded flows and `UnlabeledNodeOcr` for matching OCR text to unlabeled nodes.
+  - **Android 17 / 16KB Alignment Checker:** `scripts/check_16kb_alignment.py` verifies ELF `LOAD` segment alignment inside APKs.
 - **Browser OAuth & Gemini Nano (`auth/`, `GeminiNanoClient`):**
   - PKCE loopback OAuth (`OAuthLoopbackService` `shortService`) for **ChatGPT Responses API** (`store=false`, SSE, RSA JWKS `id_token` verification) and **OpenRouter** temporary keys, encrypted via `SecurePrefs`.
   - **Gemini Nano** on-device system model support via ML Kit (`com.google.mlkit:genai-prompt:1.0.0`).

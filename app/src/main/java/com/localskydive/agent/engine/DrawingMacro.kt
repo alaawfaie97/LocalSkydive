@@ -93,13 +93,13 @@ object DrawingMacro {
         val p = pkg.trim().lowercase()
         if (p.isEmpty()) return false
         return p == SAMSUNG_NOTES_PACKAGE || p == PENUP_PACKAGE ||
-            p.contains("samsung.android.app.note") || p.contains("sec.penup")
+            p.contains("samsung.android.app.note") || p.contains("penup")
     }
 
     /** هل الحزمة هي PENUP تحديدًا؟ (لتشخيص رفض اللمس الاصطناعي). */
     fun isPenupPackage(pkg: String): Boolean {
         val p = pkg.trim().lowercase()
-        return p == PENUP_PACKAGE || p.contains("sec.penup")
+        return p == PENUP_PACKAGE || p.contains("penup")
     }
 
     // ===== v2.1.2 — فحص ما قبل الرسم + حظر الرسم الآلي في PENUP بعد إثبات عدم وصوله =====

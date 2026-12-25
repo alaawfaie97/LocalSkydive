@@ -207,6 +207,12 @@ class OAuthAndResponsesProtocolTest {
 
         val broken = transport.parseResponseJson("not json", started)
         assertTrue(broken.error.contains("غير صالحة"))
+        assertTrue(broken.error, broken.error.contains("not json"))
+
+        // SSE body returned without text/event-stream Content-Type must auto-fallback to readStream
+        val sseFallback = transport.parseResponseJson(completedSse("""{"action":"done","text":"ok"}"""), started, strictMode = false)
+        assertEquals("", sseFallback.error)
+        assertEquals("""{"action":"done","text":"ok"}""", sseFallback.text)
     }
 
     // ===== (1b) جسم الطلب / كشف الرابط / خرائط الأخطاء / الكتالوج =====
@@ -267,6 +273,16 @@ class OAuthAndResponsesProtocolTest {
         assertTrue(ChatGptResponses.errorText("weird_code", 0).contains("weird_code"))
         assertTrue(ChatGptResponses.errorTextOfBody(429, """{"error":{"code":"rate_limit_exceeded","message":"x"}}""").contains("الحصة"))
         assertTrue(ChatGptResponses.errorTextOfBody(500, "plain").contains("مؤقتاً"))
+        val invalidClient = ChatGptResponses.errorTextOfBody(400, """{"error":"invalid_client"}""")
+        assertTrue(invalidClient, invalidClient.contains("invalid_client"))
+        val invalidGrant = ChatGptResponses.errorTextOfBody(400, """{"error":"invalid_grant","error_description":"code expired"}""")
+        assertTrue(invalidGrant, invalidGrant.contains("أعد تسجيل الدخول") && invalidGrant.contains("code expired"))
+        val invalidReq = ChatGptResponses.errorTextOfBody(400, """{"error":"invalid_request","error_description":"bad redirect_uri"}""")
+        assertTrue(invalidReq, invalidReq.contains("invalid_request") && invalidReq.contains("bad redirect_uri"))
+        assertEquals("invalid_client", ChatGptOAuth.extractOAuthErrorCode("""{"error":"invalid_client"}"""))
+        assertTrue(ChatGptOAuth.isStaleClientError("""{"error":"invalid_client"}"""))
+        assertTrue(ChatGptOAuth.isStaleClientError("""{"error":"unauthorized_client"}"""))
+        assertFalse(ChatGptOAuth.isStaleClientError("""{"error":"invalid_grant"}"""))
     }
 
     @Test
@@ -342,7 +358,11 @@ class OAuthAndResponsesProtocolTest {
         // نفس الطلب على المسار العام يُرفض (state مطلوب)
         assertTrue(parseLoginCallback("GET /auth/callback?error=access_denied HTTP/1.1", "s1") is OAuthCallbackOutcome.Invalid)
         // state صحيح + error → رفض
-        assertTrue(parseLoginCallback("GET /auth/callback?state=s1&error=access_denied HTTP/1.1", "s1") is OAuthCallbackOutcome.Denied)
+        val denied = parseLoginCallback("GET /auth/callback?state=s1&error=access_denied&error_description=plan+not+eligible HTTP/1.1", "s1")
+        assertTrue(denied is OAuthCallbackOutcome.Denied)
+        val deniedDetails = denied as OAuthCallbackOutcome.Denied
+        assertEquals("access_denied", deniedDetails.error)
+        assertEquals("plan not eligible", deniedDetails.description)
         // مسار فريد بلا شرطة مائلة/كود → غير صالح
         assertTrue(parseLoginCallback("GET $route HTTP/1.1", "s1", route) is OAuthCallbackOutcome.Invalid)
         assertTrue(parseLoginCallback("GET $route?state=s1&code=abc HTTP/1.1", "s1", "/auth/callback/other") is OAuthCallbackOutcome.Invalid)

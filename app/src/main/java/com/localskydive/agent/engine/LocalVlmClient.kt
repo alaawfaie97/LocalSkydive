@@ -946,7 +946,7 @@ class LocalVlmClient {
             stream = true,
             effort = effort
         )
-        var reply = chatGptTransport.execute(endpoint, bearer, body, onDelta)
+        var reply = chatGptTransport.execute(endpoint, bearer, body, onDelta, strictMode = false)
         if (reply.httpCode == 400 && effort != null) {
             body = chatGptTransport.buildBody(
                 model = modelName,
@@ -956,7 +956,7 @@ class LocalVlmClient {
                 stream = true,
                 effort = null
             )
-            reply = chatGptTransport.execute(endpoint, bearer, body, onDelta)
+            reply = chatGptTransport.execute(endpoint, bearer, body, onDelta, strictMode = false)
                 .copy(notice = "⚠️ Provider rejected reasoning.effort — retried without it")
         }
         val elapsed = reply.elapsedMs.takeIf { it > 0 } ?: (System.currentTimeMillis() - start)
@@ -1400,14 +1400,15 @@ Never output coordinates or element indexes. Never claim an action was done. Nev
                     timings = VlmTimings(totalMs = System.currentTimeMillis() - start)
                 )
             }
+            // ChatGPT OAuth (Sign in with ChatGPT) requires stream=true and omits max_output_tokens.
             val body = chatGptTransport.buildBody(
                 model = modelName,
                 instructions = systemPrompt,
                 inputText = "Goal: ${sanitized.text}",
-                stream = false,
-                maxOutputTokens = if (isExternal) 400 else 160
+                stream = true,
+                maxOutputTokens = null
             )
-            val reply = chatGptTransport.execute(ChatGptResponses.RESPONSES_URL, bearer, body)
+            val reply = chatGptTransport.execute(ChatGptResponses.RESPONSES_URL, bearer, body, strictMode = false)
             val elapsed = reply.elapsedMs.takeIf { it > 0 } ?: (System.currentTimeMillis() - start)
             if (reply.error.isNotBlank()) {
                 return@withContext VlmResponse(

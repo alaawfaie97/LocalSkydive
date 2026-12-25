@@ -77,6 +77,10 @@ class AgentPreferences(context: Context) {
         get() = prefs.getString(KEY_CHATGPT_CLIENT_ID, "") ?: ""
         set(value) = prefs.edit().putString(KEY_CHATGPT_CLIENT_ID, value.trim()).apply()
 
+    var chatGptPendingClientId: String
+        get() = prefs.getString(KEY_CHATGPT_PENDING_CLIENT_ID, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_CHATGPT_PENDING_CLIENT_ID, value.trim()).apply()
+
     var chatGptSubjectHash: String
         get() = prefs.getString(KEY_CHATGPT_SUBJECT_HASH, "") ?: ""
         set(value) = prefs.edit().putString(KEY_CHATGPT_SUBJECT_HASH, value.trim()).apply()
@@ -95,10 +99,21 @@ class AgentPreferences(context: Context) {
 
     fun chatGptSignedIn(): Boolean = chatGptAccessToken.isNotBlank() || chatGptRefreshToken.isNotBlank()
 
+    fun hasChatGptRegistration(): Boolean = chatGptClientId.isNotBlank() || chatGptPendingClientId.isNotBlank()
+
     fun clearChatGptTokens() {
         securePrefs.putSecret(KEY_CHATGPT_ACCESS, "")
         securePrefs.putSecret(KEY_CHATGPT_REFRESH, "")
         prefs.edit().putLong(KEY_CHATGPT_EXPIRES_AT, 0L).apply()
+    }
+
+    fun clearChatGptRegistration() {
+        clearChatGptTokens()
+        prefs.edit()
+            .remove(KEY_CHATGPT_CLIENT_ID)
+            .remove(KEY_CHATGPT_PENDING_CLIENT_ID)
+            .remove(KEY_CHATGPT_SUBJECT_HASH)
+            .apply()
     }
 
     // Local NPU Server settings
@@ -517,6 +532,7 @@ class AgentPreferences(context: Context) {
         private const val KEY_CHATGPT_REFRESH = "chatgpt_oauth_refresh"
         private const val KEY_CHATGPT_EXPIRES_AT = "chatgpt_oauth_expires_at"
         private const val KEY_CHATGPT_CLIENT_ID = "chatgpt_oauth_client_id"
+        private const val KEY_CHATGPT_PENDING_CLIENT_ID = "chatgpt_oauth_pending_client_id"
         private const val KEY_CHATGPT_SUBJECT_HASH = "chatgpt_oauth_subject_hash"
         private const val KEY_CHATGPT_HOST_ID = "chatgpt_oauth_host_id"
         private const val KEY_CHATGPT_MODEL = "chatgpt_oauth_model"

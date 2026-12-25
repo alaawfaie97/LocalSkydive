@@ -266,10 +266,32 @@ internal object ChatGptOAuth {
         OAuthPkce.form(listOf("token" to refreshToken, "token_type_hint" to "refresh_token", "client_id" to client))
 
     fun providerErrorText(json: JSONObject): String {
-        val err = json.optJSONObject("error")
-        val code = (err?.opt("code") as? String)?.takeIf { it.isNotBlank() } ?: (err?.opt("type") as? String)
-        val message = err?.optString("message")?.takeIf { it.isNotBlank() }
+        val errObj = json.optJSONObject("error")
+        val errStr = (json.opt("error") as? String)?.takeIf { it.isNotBlank() }
+        val code = (errObj?.opt("code") as? String)?.takeIf { it.isNotBlank() }
+            ?: (errObj?.opt("type") as? String)?.takeIf { it.isNotBlank() }
+            ?: errStr
+        val message = errObj?.optString("message")?.takeIf { it.isNotBlank() }
+            ?: (json.opt("error_description") as? String)?.takeIf { it.isNotBlank() }
         return ChatGptResponses.errorText(code, 0, message)
+    }
+
+    fun extractOAuthErrorCode(raw: String): String? {
+        val json = try {
+            JSONObject(raw)
+        } catch (_: Exception) {
+            return null
+        }
+        val errObj = json.optJSONObject("error")
+        return (errObj?.opt("code") as? String)?.takeIf { it.isNotBlank() }
+            ?: (errObj?.opt("type") as? String)?.takeIf { it.isNotBlank() }
+            ?: (json.opt("error") as? String)?.takeIf { it.isNotBlank() }
+            ?: (json.opt("code") as? String)?.takeIf { it.isNotBlank() }
+    }
+
+    fun isStaleClientError(raw: String): Boolean {
+        val code = extractOAuthErrorCode(raw)?.lowercase() ?: return false
+        return code == "invalid_client" || code == "unauthorized_client"
     }
 
     /** اختيار الموديل الافتراضي: السابق إن كان صالحاً وإلا أول موديل بـeffort متاح ثم الأول. */
@@ -283,13 +305,22 @@ internal class ChatGptOAuthClient(private val http: OkHttpClient = defaultHttp()
 
     private val transport: ChatGptResponsesTransport by lazy { ChatGptResponsesTransport(http) }
 
-    suspend fun signIn(context: Context, prefs: AgentPreferences): AuthOutcome = withContext(Dispatchers.IO) {
+    suspend fun signIn(
+        context: Context,
+        prefs: AgentPreferences,
+        newAccount: Boolean = false
+    ): AuthOutcome = withContext(Dispatchers.IO) {
+        if (newAccount) prefs.clearChatGptRegistration()
         val verifier = OAuthPkce.randomToken()
         val state = OAuthPkce.randomToken()
         val nonce = OAuthPkce.randomToken()
         val hostId = prefs.chatGptHostId.ifBlank { "urn:uuid:${UUID.randomUUID()}" }
         if (prefs.chatGptHostId.isBlank()) prefs.chatGptHostId = hostId
-        val previousClient = prefs.chatGptClientId.takeIf { it.isNotBlank() }
+        val previousClient = if (newAccount) {
+            null
+        } else {
+            prefs.chatGptPendingClientId.ifBlank { prefs.chatGptClientId }.takeIf { it.isNotBlank() }
+        }
         if (!OAuthLoopbackService.start(context, CALLBACK_PATH)) {
             return@withContext AuthOutcome.Failure("تعذّر تشغيل خدمة استقبال تسجيل الدخول")
         }
@@ -314,17 +345,30 @@ internal class ChatGptOAuthClient(private val http: OkHttpClient = defaultHttp()
                 OAuthLoopbackOutcome.CODE -> result.code
                 OAuthLoopbackOutcome.CANCELLED -> return@withContext AuthOutcome.Cancelled
                 OAuthLoopbackOutcome.TIMEOUT -> return@withContext AuthOutcome.Failure("انتهت مهلة تسجيل الدخول — أعد المحاولة")
-                OAuthLoopbackOutcome.DENIED -> return@withContext AuthOutcome.Failure("تم رفض تسجيل الدخول من المتصفح")
+                OAuthLoopbackOutcome.DENIED -> {
+                    val detail = result.error.trim()
+                    if (detail.contains("invalid_client", ignoreCase = true) ||
+                        detail.contains("unauthorized_client", ignoreCase = true)
+                    ) {
+                        prefs.clearChatGptRegistration()
+                    }
+                    val msg = if (detail.isNotBlank()) "Sign-in denied in browser ($detail)" else "Sign-in denied in browser"
+                    return@withContext AuthOutcome.Failure(msg)
+                }
                 else -> return@withContext AuthOutcome.Failure("تعذّر استقبال نتيجة تسجيل الدخول")
             } ?: return@withContext AuthOutcome.Failure("لم يصل رمز تسجيل الدخول من المتصفح")
             val client = ChatGptOAuth.issuedClient(code.client, previousClient)
                 ?: return@withContext AuthOutcome.Failure("استجابة تسجيل الدخول بلا client_id صالح")
+            if (previousClient == null) prefs.chatGptPendingClientId = client
             val nowSec = System.currentTimeMillis() / 1000
             val (httpCode, replyJson) = httpPostForm(
                 ChatGptOAuth.TOKEN_ENDPOINT,
                 ChatGptOAuth.exchangeForm(code.code, verifier, callback, client)
             )
             if (httpCode !in 200..299) {
+                if (ChatGptOAuth.isStaleClientError(replyJson)) {
+                    prefs.clearChatGptRegistration()
+                }
                 return@withContext AuthOutcome.Failure(ChatGptResponses.errorTextOfBody(httpCode, replyJson))
             }
             val tokens = try {
@@ -350,12 +394,13 @@ internal class ChatGptOAuthClient(private val http: OkHttpClient = defaultHttp()
                 return@withContext AuthOutcome.Failure("تعذّر التحقق من هوية الحساب: ${e.message}")
             }
             if (previousClient == client && prefs.chatGptSubjectHash.isNotBlank() && prefs.chatGptSubjectHash != subjectHash) {
-                return@withContext AuthOutcome.Failure("هذا الحساب يختلف عن الحساب المسجّل سابقاً — سجّل الخروج ثم أعد تسجيل الدخول")
+                return@withContext AuthOutcome.Failure("This account differs from the saved registration — choose \"New sign-in (reset old link)\"")
             }
             prefs.chatGptAccessToken = tokens.accessToken
             prefs.chatGptRefreshToken = tokens.refreshToken
             prefs.chatGptExpiresAtSec = tokens.expiresAtSec
             prefs.chatGptClientId = client
+            prefs.chatGptPendingClientId = ""
             prefs.chatGptSubjectHash = subjectHash
             val catalog = transport.listModels(tokens.accessToken).models
             val preferred = ChatGptOAuth.pickDefaultModel(catalog, prefs.chatGptModel)
@@ -411,7 +456,11 @@ internal class ChatGptOAuthClient(private val http: OkHttpClient = defaultHttp()
             )
             if (code !in 200..299) {
                 if (code == 400 || code == 401) {
-                    prefs.clearChatGptTokens()
+                    if (ChatGptOAuth.isStaleClientError(body)) {
+                        prefs.clearChatGptRegistration()
+                    } else {
+                        prefs.clearChatGptTokens()
+                    }
                     null
                 } else {
                     current.accessToken.takeIf { it.isNotBlank() }

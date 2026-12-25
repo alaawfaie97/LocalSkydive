@@ -40,6 +40,7 @@ import java.util.concurrent.TimeUnit
 internal const val CALLBACK_PATH = "/auth/callback"
 internal const val OAUTH_DEFAULT_TIMEOUT_MS = 140_000L
 private const val MAX_REQUEST_LINE = 8192
+private const val DENIED_PAGE_MESSAGE = "Sign-in was not completed — you can return to LocalSkydive and close this page."
 
 /** رمز التفويض المستلم من المتصفح (+ client_id الصادر من المزود إن وُجد). */
 internal data class OAuthCode(val code: String, val client: String?)
@@ -47,7 +48,7 @@ internal data class OAuthCode(val code: String, val client: String?)
 /** نتيجة تحليل طلب الـcallback القادم من المتصفح. */
 internal sealed class OAuthCallbackOutcome {
     data class Code(val code: String, val client: String?) : OAuthCallbackOutcome()
-    object Denied : OAuthCallbackOutcome()
+    data class Denied(val error: String = "", val description: String = "") : OAuthCallbackOutcome()
     object Invalid : OAuthCallbackOutcome()
 }
 
@@ -79,10 +80,18 @@ internal fun parseLoginCallback(
         }
         // OpenRouter omits state on denial. Only its one-time URL may cancel without state.
         if (route != CALLBACK_PATH && "state" !in params && "code" !in params && params["error"] == "access_denied") {
-            return OAuthCallbackOutcome.Denied
+            return OAuthCallbackOutcome.Denied(
+                error = "access_denied",
+                description = params["error_description"].orEmpty().trim().take(160)
+            )
         }
         if (params["state"] != state) return OAuthCallbackOutcome.Invalid
-        if ("error" in params) return OAuthCallbackOutcome.Denied
+        if ("error" in params) {
+            return OAuthCallbackOutcome.Denied(
+                error = params["error"].orEmpty().trim().take(64),
+                description = params["error_description"].orEmpty().trim().take(160)
+            )
+        }
         val code = params["code"] ?: return OAuthCallbackOutcome.Invalid
         if (code.length !in 1..4096 || code.any { it !in '!'..'~' }) return OAuthCallbackOutcome.Invalid
         val client = params["client_id"]
@@ -190,9 +199,12 @@ internal class OAuthLoopbackListener(val route: String = CALLBACK_PATH) : Closea
                                 writeHttp(conn, 200, message)
                                 OAuthLoopbackResult(OAuthLoopbackOutcome.CODE, OAuthCode(parsed.code, parsed.client))
                             }
-                            OAuthCallbackOutcome.Denied -> {
-                                writeHttp(conn, 200, message)
-                                OAuthLoopbackResult(OAuthLoopbackOutcome.DENIED)
+                            is OAuthCallbackOutcome.Denied -> {
+                                writeHttp(conn, 200, DENIED_PAGE_MESSAGE)
+                                val detail = listOf(parsed.error, parsed.description)
+                                    .filter { it.isNotBlank() }
+                                    .joinToString(": ")
+                                OAuthLoopbackResult(OAuthLoopbackOutcome.DENIED, error = detail)
                             }
                             OAuthCallbackOutcome.Invalid -> {
                                 writeHttp(conn, 400, "Invalid request")

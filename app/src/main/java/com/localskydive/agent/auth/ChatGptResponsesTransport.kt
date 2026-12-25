@@ -48,7 +48,9 @@ internal object ChatGptResponses {
     const val MODELS_URL = "$BASE_URL/models"
     const val STREAM_LIMIT_BYTES = 16 * 1024 * 1024
     const val EVENT_LIMIT_BYTES = 256 * 1024
+    const val LENIENT_EVENT_LIMIT_BYTES = 8 * 1024 * 1024
     const val REPLY_LIMIT_CHARS = 32 * 1024
+    const val LENIENT_REPLY_LIMIT_CHARS = 512 * 1024
     const val MAX_MODELS = 4096
     val ALLOWED_EFFORTS: Set<String> = setOf("none", "minimal", "low")
 
@@ -80,8 +82,14 @@ internal object ChatGptResponses {
             "subscription_sharing_usage_unavailable", "subscription_sharing_user_unavailable",
             "server_error", "overloaded_error" -> "المزود مشغول مؤقتاً — أعد المحاولة"
             "subscription_sharing_invalid_user", "invalid_grant", "invalid_refresh_token",
-            "refresh_token_expired", "refresh_token_invalidated", "refresh_token_reused" ->
-                "انتهت صلاحية جلسة تسجيل الدخول — أعد تسجيل الدخول بـ ChatGPT"
+            "refresh_token_expired", "refresh_token_invalidated", "refresh_token_reused" -> {
+                val detail = listOfNotNull(code, safeMessage).joinToString(": ")
+                "انتهت صلاحية جلسة تسجيل الدخول — أعد تسجيل الدخول بـ ChatGPT ($detail)"
+            }
+            "invalid_client", "unauthorized_client" ->
+                "معرّف تسجيل التطبيق غير صالح ($code) — تم تصفير الربط، أعد تسجيل الدخول بـ ChatGPT"
+            "access_denied" -> "تم رفض التفويض من ChatGPT (access_denied)"
+            "invalid_scope" -> "هذا الحساب أو الجلسة لا يملك الصلاحية المطلوبة (invalid_scope)"
             "subscription_sharing_user_not_eligible", "subscription_sharing_route_not_supported",
             "subscription_sharing_unsupported_capability", "chatpass_v2_scope_not_authorized",
             "chatpass_v2_invalid_authorization_context" -> "هذا الحساب أو الموديل غير مؤهل للاستخدام عبر ChatGPT"
@@ -97,6 +105,7 @@ internal object ChatGptResponses {
                 429 -> "تجاوزت الحد المسموح — حاول لاحقاً"
                 500, 502, 503, 529 -> "المزود مشغول مؤقتاً — أعد المحاولة"
                 else -> when {
+                    code != null && !safeMessage.isNullOrBlank() -> "فشل المزود (${code.take(48)}): $safeMessage"
                     code != null -> "فشل المزود (${code.take(48)})"
                     !safeMessage.isNullOrBlank() -> safeMessage
                     status > 0 -> "HTTP $status"
@@ -158,10 +167,15 @@ internal object ChatGptResponses {
         } catch (_: Exception) {
             null
         }
-        val err = json?.optJSONObject("error")
-        val code = (err?.opt("code") as? String)?.takeIf { it.isNotBlank() }
+        val errObj = json?.optJSONObject("error")
+        val errStr = (json?.opt("error") as? String)?.takeIf { it.isNotBlank() }
+        val code = (errObj?.opt("code") as? String)?.takeIf { it.isNotBlank() }
+            ?: (errObj?.opt("type") as? String)?.takeIf { it.isNotBlank() }
+            ?: errStr
             ?: (json?.opt("code") as? String)?.takeIf { it.isNotBlank() }
-        val message = err?.optString("message")?.takeIf { it.isNotBlank() }
+        val message = errObj?.optString("message")?.takeIf { it.isNotBlank() }
+            ?: (json?.opt("error_description") as? String)?.takeIf { it.isNotBlank() }
+            ?: (json?.opt("message") as? String)?.takeIf { it.isNotBlank() }
         return errorText(code, httpCode, message)
     }
 }
@@ -173,7 +187,10 @@ internal object ChatGptResponses {
  * - يُرسل كل كائن مكتمل فوراً؛ يعيد `true` عند `[DONE]`؛
  * - يرمي [ResponsesStreamError] عند بث أكبر من الحد أو JSON غير متوازن.
  */
-internal fun InputStream.forEachSseEvent(readEvent: (String) -> Boolean) {
+internal fun InputStream.forEachSseEvent(
+    eventLimitBytes: Int = ChatGptResponses.EVENT_LIMIT_BYTES,
+    readEvent: (String) -> Boolean
+) {
     val line = ByteArrayOutputStream()
     val pending = StringBuilder()
     val chunk = ByteArray(8192)
@@ -211,7 +228,7 @@ internal fun InputStream.forEachSseEvent(readEvent: (String) -> Boolean) {
         }
         if (text != "data" && !text.startsWith("data:")) return false
         eventBytes += bytes
-        if (eventBytes > ChatGptResponses.EVENT_LIMIT_BYTES) throw ResponsesStreamError("حدث بث أكبر من الحد المسموح")
+        if (eventBytes > eventLimitBytes) throw ResponsesStreamError("حدث بث أكبر من الحد المسموح")
         val field = text.substringAfter(':', "").trim(' ', '\t')
         depth += objectBalance(field)
         if (depth < 0) throw ResponsesStreamError("بث غير صالح (أقواس زائدة)")
@@ -249,12 +266,12 @@ internal fun InputStream.forEachSseEvent(readEvent: (String) -> Boolean) {
             if (byte != '\n'.code && byte != '\r'.code) continue
             skipLF = byte == '\r'.code
             line.write(chunk, start, index - start)
-            if (line.size() > ChatGptResponses.EVENT_LIMIT_BYTES) throw ResponsesStreamError("سطر بث أكبر من الحد المسموح")
+            if (line.size() > eventLimitBytes) throw ResponsesStreamError("سطر بث أكبر من الحد المسموح")
             if (finishLine()) return
             start = index + 1
         }
         line.write(chunk, start, count - start)
-        if (line.size() > ChatGptResponses.EVENT_LIMIT_BYTES) throw ResponsesStreamError("سطر بث أكبر من الحد المسموح")
+        if (line.size() > eventLimitBytes) throw ResponsesStreamError("سطر بث أكبر من الحد المسموح")
     }
     if (line.size() > 0) finishLine()
     if (pending.isNotEmpty()) throw ResponsesStreamError("انقطع بث الرد قبل اكتماله")
@@ -297,7 +314,13 @@ internal class ChatGptResponsesTransport(private val http: OkHttpClient = defaul
      * ينفّذ الطلب ويعيد النص النهائي/الاستخدام/الخطأ. عند `stream=true` يُقرأ SSE ويُستدعى
      * [onDelta] لكل جزء نص؛ إن أرجع المزود JSON عادياً (تجاهل stream) يُحلَّل كذلك.
      */
-    fun execute(endpoint: String, bearer: String, body: JSONObject, onDelta: ((String) -> Unit)? = null): ResponsesReply {
+    fun execute(
+        endpoint: String,
+        bearer: String,
+        body: JSONObject,
+        onDelta: ((String) -> Unit)? = null,
+        strictMode: Boolean = true
+    ): ResponsesReply {
         val started = System.currentTimeMillis()
         val request = Request.Builder()
             .url(endpoint)
@@ -325,10 +348,10 @@ internal class ChatGptResponsesTransport(private val http: OkHttpClient = defaul
                 if (responseBody == null) {
                     ResponsesReply(httpCode = code, error = "استجابة فارغة من المزود", elapsedMs = System.currentTimeMillis() - started)
                 } else if (contentType.contains("event-stream")) {
-                    readStream(responseBody.byteStream(), onDelta).copy(httpCode = code)
+                    readStream(responseBody.byteStream(), onDelta, strictMode).copy(httpCode = code)
                 } else {
                     val raw = responseBody.string()
-                    parseResponseJson(raw, started).copy(httpCode = code)
+                    parseResponseJson(raw, started, strictMode, onDelta).copy(httpCode = code)
                 }
             }
         } catch (_: SocketTimeoutException) {
@@ -340,23 +363,37 @@ internal class ChatGptResponsesTransport(private val http: OkHttpClient = defaul
         }
     }
 
-    fun readStream(input: InputStream, onDelta: ((String) -> Unit)? = null): ResponsesReply {
+    fun readStream(
+        input: InputStream,
+        onDelta: ((String) -> Unit)? = null,
+        strictMode: Boolean = true
+    ): ResponsesReply {
         val started = System.currentTimeMillis()
         var completed: JSONObject? = null
         val streamed = StringBuilder()
         var streamFailure: String? = null
+        var lastUsage: JSONObject? = null
         try {
-            input.forEachSseEvent { data ->
+            val evtLimit = if (strictMode) ChatGptResponses.EVENT_LIMIT_BYTES else ChatGptResponses.LENIENT_EVENT_LIMIT_BYTES
+            input.forEachSseEvent(eventLimitBytes = evtLimit) { data ->
                 if (data == "[DONE]") {
-                    if (completed == null) throw ResponsesStreamError("انقطع بث الرد قبل اكتماله (بلا response.completed)")
+                    if (completed == null) {
+                        if (!strictMode && streamed.isNotEmpty()) return@forEachSseEvent true
+                        throw ResponsesStreamError("انقطع بث الرد قبل اكتماله (بلا response.completed)")
+                    }
                     return@forEachSseEvent true
                 }
-                if (completed != null) throw ResponsesStreamError("أحداث بث إضافية بعد response.completed")
+                if (completed != null) {
+                    if (strictMode) throw ResponsesStreamError("أحداث بث إضافية بعد response.completed")
+                    return@forEachSseEvent false
+                }
                 val event = try {
                     JSONObject(data)
                 } catch (_: Exception) {
                     throw ResponsesStreamError("حدث بث غير صالح")
                 }
+                event.optJSONObject("usage")?.let { lastUsage = it }
+                event.optJSONObject("response")?.optJSONObject("usage")?.let { lastUsage = it }
                 when (event.optString("type")) {
                     "response.failed", "response.incomplete", "error" ->
                         throw ResponsesStreamError(ChatGptResponses.errorTextOfEvent(event))
@@ -364,13 +401,15 @@ internal class ChatGptResponsesTransport(private val http: OkHttpClient = defaul
                         throw ResponsesStreamError("رفض المزود تنفيذ الطلب (refusal)")
                     "response.output_text.delta" -> {
                         val part = event.optString("delta", "")
-                        if (streamed.length + part.length > ChatGptResponses.REPLY_LIMIT_CHARS) {
-                            throw ResponsesStreamError("الرد أطول من الحد المسموح (${ChatGptResponses.REPLY_LIMIT_CHARS} حرفاً)")
+                        val maxChars = if (strictMode) ChatGptResponses.REPLY_LIMIT_CHARS else ChatGptResponses.LENIENT_REPLY_LIMIT_CHARS
+                        if (streamed.length + part.length > maxChars) {
+                            throw ResponsesStreamError("الرد أطول من الحد المسموح ($maxChars حرفاً)")
                         }
                         streamed.append(part)
                         if (part.isNotEmpty()) onDelta?.invoke(part)
                     }
-                    "response.completed" -> completed = event.optJSONObject("response")
+                    "response.completed" -> completed = event.optJSONObject("response") ?: event
+                    "response.done" -> if (!strictMode) completed = event.optJSONObject("response") ?: event
                 }
                 false
             }
@@ -387,9 +426,22 @@ internal class ChatGptResponsesTransport(private val http: OkHttpClient = defaul
             return ResponsesReply(error = streamFailure, elapsedMs = System.currentTimeMillis() - started)
         }
         val response = completed
-            ?: return ResponsesReply(error = "انقطع بث الرد قبل اكتماله (بلا response.completed)", elapsedMs = System.currentTimeMillis() - started)
+        if (response == null) {
+            if (!strictMode && streamed.isNotEmpty()) {
+                return ResponsesReply(
+                    text = streamed.toString(),
+                    promptTokens = lastUsage?.optInt("input_tokens", lastUsage?.optInt("prompt_tokens", 0) ?: 0) ?: 0,
+                    outputTokens = lastUsage?.optInt("output_tokens", lastUsage?.optInt("completion_tokens", 0) ?: 0) ?: 0,
+                    elapsedMs = System.currentTimeMillis() - started
+                )
+            }
+            return ResponsesReply(
+                error = "انقطع بث الرد قبل اكتماله (بلا response.completed)",
+                elapsedMs = System.currentTimeMillis() - started
+            )
+        }
         val parsed = try {
-            extractFinal(response, if (streamed.isEmpty()) null else streamed.toString())
+            extractFinal(response, if (streamed.isEmpty()) null else streamed.toString(), strictMode)
         } catch (failure: ResponsesStreamError) {
             ResponsesReply(error = failure.message ?: "استجابة غير صالحة")
         } catch (failure: Exception) {
@@ -398,17 +450,28 @@ internal class ChatGptResponsesTransport(private val http: OkHttpClient = defaul
         return parsed.copy(elapsedMs = System.currentTimeMillis() - started)
     }
 
-    fun parseResponseJson(raw: String, started: Long = System.currentTimeMillis()): ResponsesReply {
+    fun parseResponseJson(
+        raw: String,
+        started: Long = System.currentTimeMillis(),
+        strictMode: Boolean = true,
+        onDelta: ((String) -> Unit)? = null
+    ): ResponsesReply {
+        val trimmed = raw.trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+        if (trimmed.startsWith("event:") || trimmed.startsWith("data:") || trimmed.startsWith(":")) {
+            return readStream(trimmed.byteInputStream(Charsets.UTF_8), onDelta, strictMode)
+        }
         val root = try {
-            JSONObject(raw)
+            JSONObject(trimmed)
         } catch (e: Exception) {
-            return ResponsesReply(error = "استجابة غير صالحة (${e.javaClass.simpleName})", elapsedMs = System.currentTimeMillis() - started)
+            val preview = trimmed.replace(Regex("[\\r\\n\\t]+"), " ").take(80)
+            val detail = if (preview.isBlank()) "empty" else "len=${raw.length}: $preview"
+            return ResponsesReply(error = "استجابة غير صالحة (${e.javaClass.simpleName} · $detail)", elapsedMs = System.currentTimeMillis() - started)
         }
         if (!root.isNull("error") && root.optString("status") != "completed") {
             return ResponsesReply(error = ChatGptResponses.errorTextOfEvent(root), elapsedMs = System.currentTimeMillis() - started)
         }
         val parsed = try {
-            extractFinal(root, null)
+            extractFinal(root, null, strictMode)
         } catch (failure: ResponsesStreamError) {
             ResponsesReply(error = failure.message ?: "استجابة غير صالحة")
         } catch (failure: Exception) {
@@ -417,41 +480,103 @@ internal class ChatGptResponsesTransport(private val http: OkHttpClient = defaul
         return parsed.copy(elapsedMs = System.currentTimeMillis() - started)
     }
 
-    private fun extractFinal(response: JSONObject, streamed: String?): ResponsesReply {
+    private fun extractFinal(response: JSONObject, streamed: String?, strictMode: Boolean = true): ResponsesReply {
         if (!response.isNull("error")) {
             throw ResponsesStreamError(ChatGptResponses.errorTextOfEvent(JSONObject().put("response", response)))
         }
-        if (response.optString("status") != "completed" || !response.isNull("incomplete_details")) {
+        val respStatus = response.optString("status")
+        if (strictMode) {
+            if (respStatus != "completed" || !response.isNull("incomplete_details")) {
+                throw ResponsesStreamError(ChatGptResponses.errorTextOfEvent(JSONObject().put("response", response)))
+            }
+            val output = response.optJSONArray("output") ?: throw ResponsesStreamError("رد ChatGPT بلا مخرجات")
+            var answer: String? = null
+            for (index in 0 until output.length()) {
+                val item = output.optJSONObject(index) ?: throw ResponsesStreamError("رد ChatGPT غير صالح")
+                if (item.optString("type") == "reasoning") continue
+                if (item.optString("type") != "message" || item.optString("role") != "assistant") {
+                    throw ResponsesStreamError("رد ChatGPT غير صالح (مخرجات غير متوقعة)")
+                }
+                if (item.optString("status") != "completed" || answer != null) {
+                    throw ResponsesStreamError("رد ChatGPT غير مكتمل")
+                }
+                val parts = item.optJSONArray("content") ?: throw ResponsesStreamError("رد ChatGPT بلا محتوى")
+                if (parts.length() != 1) throw ResponsesStreamError("رد ChatGPT غير صالح (أجزاء متعددة)")
+                val part = parts.optJSONObject(0) ?: throw ResponsesStreamError("رد ChatGPT غير صالح")
+                val type = part.optString("type")
+                if (type == "refusal") throw ResponsesStreamError("رفض المزود تنفيذ الطلب (refusal)")
+                if (type != "output_text") throw ResponsesStreamError("رد ChatGPT غير صالح (نوع المحتوى $type)")
+                answer = (part.opt("text") as? String) ?: throw ResponsesStreamError("رد ChatGPT بلا نص")
+            }
+            val text = answer ?: throw ResponsesStreamError("رد ChatGPT بلا نص")
+            if (streamed != null && text != streamed) {
+                throw ResponsesStreamError("اختلاف نص البث عن الرد النهائي — أعد المحاولة")
+            }
+            val usage = response.optJSONObject("usage")
+            return ResponsesReply(
+                text = text,
+                promptTokens = usage?.optInt("input_tokens", 0) ?: 0,
+                outputTokens = usage?.optInt("output_tokens", 0) ?: 0
+            )
+        }
+
+        if (respStatus == "failed" || respStatus == "cancelled" || respStatus == "incomplete") {
             throw ResponsesStreamError(ChatGptResponses.errorTextOfEvent(JSONObject().put("response", response)))
         }
-        val output = response.optJSONArray("output") ?: throw ResponsesStreamError("رد ChatGPT بلا مخرجات")
-        var answer: String? = null
-        for (index in 0 until output.length()) {
-            val item = output.optJSONObject(index) ?: throw ResponsesStreamError("رد ChatGPT غير صالح")
-            if (item.optString("type") == "reasoning") continue
-            if (item.optString("type") != "message" || item.optString("role") != "assistant") {
-                throw ResponsesStreamError("رد ChatGPT غير صالح (مخرجات غير متوقعة)")
+        val output = response.optJSONArray("output")
+        val finalPhaseTexts = mutableListOf<String>()
+        val assistantTexts = mutableListOf<String>()
+        val commentaryTexts = mutableListOf<String>()
+        if (output != null) {
+            for (index in 0 until output.length()) {
+                val item = output.optJSONObject(index) ?: continue
+                val itemType = item.optString("type")
+                if (itemType == "reasoning" || (itemType.isNotBlank() && itemType != "message")) continue
+                val role = item.optString("role")
+                if (role.isNotBlank() && role != "assistant") continue
+                val itemStatus = item.optString("status")
+                if (itemStatus == "failed" || itemStatus == "incomplete") {
+                    throw ResponsesStreamError("رد ChatGPT غير مكتمل (status=$itemStatus)")
+                }
+                val itemText = StringBuilder()
+                val rawContent = item.opt("content")
+                when (rawContent) {
+                    is String -> itemText.append(rawContent)
+                    is org.json.JSONArray -> {
+                        for (pIdx in 0 until rawContent.length()) {
+                            val part = rawContent.optJSONObject(pIdx) ?: continue
+                            val partType = part.optString("type")
+                            if (partType == "refusal") throw ResponsesStreamError("رفض المزود تنفيذ الطلب (refusal)")
+                            if (partType == "output_text" || partType == "text" || partType.isBlank()) {
+                                val t = part.optString("text", "")
+                                if (t.isNotEmpty()) itemText.append(t)
+                            }
+                        }
+                    }
+                }
+                val cleaned = itemText.toString().trim()
+                if (cleaned.isNotEmpty()) {
+                    when (item.optString("phase").lowercase()) {
+                        "final_answer", "final" -> finalPhaseTexts.add(cleaned)
+                        "commentary" -> commentaryTexts.add(cleaned)
+                        else -> assistantTexts.add(cleaned)
+                    }
+                }
             }
-            if (item.optString("status") != "completed" || answer != null) {
-                throw ResponsesStreamError("رد ChatGPT غير مكتمل")
-            }
-            val parts = item.optJSONArray("content") ?: throw ResponsesStreamError("رد ChatGPT بلا محتوى")
-            if (parts.length() != 1) throw ResponsesStreamError("رد ChatGPT غير صالح (أجزاء متعددة)")
-            val part = parts.optJSONObject(0) ?: throw ResponsesStreamError("رد ChatGPT غير صالح")
-            val type = part.optString("type")
-            if (type == "refusal") throw ResponsesStreamError("رفض المزود تنفيذ الطلب (refusal)")
-            if (type != "output_text") throw ResponsesStreamError("رد ChatGPT غير صالح (نوع المحتوى $type)")
-            answer = (part.opt("text") as? String) ?: throw ResponsesStreamError("رد ChatGPT بلا نص")
         }
-        val text = answer ?: throw ResponsesStreamError("رد ChatGPT بلا نص")
-        if (streamed != null && text != streamed) {
-            throw ResponsesStreamError("اختلاف نص البث عن الرد النهائي — أعد المحاولة")
+        val text = when {
+            finalPhaseTexts.isNotEmpty() -> finalPhaseTexts.joinToString("\n")
+            assistantTexts.isNotEmpty() -> assistantTexts.joinToString("\n")
+            response.optString("output_text").isNotBlank() -> response.optString("output_text").trim()
+            !streamed.isNullOrBlank() -> streamed.trim()
+            commentaryTexts.isNotEmpty() -> commentaryTexts.joinToString("\n")
+            else -> throw ResponsesStreamError("رد ChatGPT بلا نص")
         }
         val usage = response.optJSONObject("usage")
         return ResponsesReply(
             text = text,
-            promptTokens = usage?.optInt("input_tokens", 0) ?: 0,
-            outputTokens = usage?.optInt("output_tokens", 0) ?: 0
+            promptTokens = usage?.optInt("input_tokens", 0)?.takeIf { it > 0 } ?: usage?.optInt("prompt_tokens", 0) ?: 0,
+            outputTokens = usage?.optInt("output_tokens", 0)?.takeIf { it > 0 } ?: usage?.optInt("completion_tokens", 0) ?: 0
         )
     }
 

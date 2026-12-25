@@ -2268,12 +2268,13 @@ class MainActivity : AppCompatActivity() {
         val chatGpt = prefs.chatGptSignedIn()
         val openRouter = prefs.openRouterOAuthKey.isNotBlank()
         binding.btnOAuthCancel.visibility = if (busy) View.VISIBLE else View.GONE
-        binding.btnOAuthSignOut.visibility = if (!busy && (chatGpt || openRouter)) View.VISIBLE else View.GONE
+        binding.btnOAuthSignOut.visibility = if (!busy && (chatGpt || openRouter || prefs.hasChatGptRegistration())) View.VISIBLE else View.GONE
         binding.txtOAuthStatus.text = when {
             busy -> getString(R.string.auth_waiting_browser)
             chatGpt && openRouter -> "Connected: ChatGPT & OpenRouter (encrypted on device)"
             chatGpt -> "Connected: ChatGPT OAuth (store=false · encrypted on device)"
             openRouter -> "Connected: OpenRouter temporary key (encrypted on device)"
+            prefs.hasChatGptRegistration() -> "Not signed in (saved ChatGPT client registration present)"
             nanoAvailability == NanoAvailability.READY -> "Gemini Nano (ML Kit system model) is ready."
             else -> "No OAuth account connected."
         }
@@ -2284,10 +2285,30 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Sign-in already in progress — complete it in your browser.", Toast.LENGTH_SHORT).show()
             return
         }
+        if (prefs.hasChatGptRegistration()) {
+            AlertDialog.Builder(this)
+                .setTitle("Sign in with ChatGPT")
+                .setMessage(
+                    "A previous ChatGPT app registration is saved on this device. If you saw an HTTP 400 error or want to use a different account, choose \"New sign-in\" to reset it."
+                )
+                .setPositiveButton("New sign-in (reset old link)") { _, _ ->
+                    launchChatGptSignIn(newAccount = true)
+                }
+                .setNeutralButton("Continue with saved link") { _, _ ->
+                    launchChatGptSignIn(newAccount = false)
+                }
+                .setNegativeButton(getString(R.string.auth_cancel), null)
+                .show()
+            return
+        }
+        launchChatGptSignIn(newAccount = false)
+    }
+
+    private fun launchChatGptSignIn(newAccount: Boolean) {
         oauthJob = lifecycleScope.launch {
             refreshAuthUi()
             val outcome = try {
-                ChatGptOAuthClient().signIn(this@MainActivity, prefs)
+                ChatGptOAuthClient().signIn(this@MainActivity, prefs, newAccount = newAccount)
             } catch (e: Exception) {
                 AuthOutcome.Failure("Sign-in failed (${e.javaClass.simpleName})")
             }
@@ -2401,9 +2422,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showSignOutDialog() {
-        val choices = mutableListOf<Pair<String, Boolean>>()
-        if (prefs.chatGptSignedIn()) choices += "Sign out of ChatGPT (revoke session)" to true
-        if (prefs.openRouterOAuthKey.isNotBlank()) choices += "Sign out of OpenRouter (delete temporary key)" to false
+        val choices = mutableListOf<Pair<String, Int>>()
+        if (prefs.chatGptSignedIn()) choices += "Sign out of ChatGPT (revoke session)" to 1
+        if (prefs.hasChatGptRegistration()) choices += "Reset saved ChatGPT registration (start fresh)" to 2
+        if (prefs.openRouterOAuthKey.isNotBlank()) choices += "Sign out of OpenRouter (delete temporary key)" to 3
         if (choices.isEmpty()) {
             Toast.makeText(this, "No OAuth account connected.", Toast.LENGTH_SHORT).show()
             return
@@ -2412,7 +2434,20 @@ class MainActivity : AppCompatActivity() {
             .setTitle("Sign out")
             .setItems(choices.map { it.first }.toTypedArray()) { dialog, which ->
                 dialog.dismiss()
-                performSignOut(choices[which].second)
+                when (choices[which].second) {
+                    1 -> performSignOut(chatGpt = true)
+                    2 -> {
+                        val wasChatGpt = prefs.useExternalApi && ChatGptResponses.isResponsesBase(prefs.externalBaseUrl)
+                        prefs.clearChatGptRegistration()
+                        if (wasChatGpt) {
+                            prefs.useExternalApi = false
+                            applyModeUi(false)
+                        }
+                        Toast.makeText(this, "Saved ChatGPT registration cleared.", Toast.LENGTH_LONG).show()
+                        refreshAuthUi()
+                    }
+                    else -> performSignOut(chatGpt = false)
+                }
             }
             .setNegativeButton(getString(R.string.auth_cancel), null)
             .show()

@@ -11,6 +11,8 @@ import com.localskydive.agent.ink.InkStroke
 import com.localskydive.agent.ink.InkStrokeSink
 import com.localskydive.agent.ink.InkStyle
 import com.localskydive.agent.safety.PromptInjectionSanitizer
+import com.localskydive.agent.sandbox.SandboxCommandPolicy
+import com.localskydive.agent.ui.AskUserPolicy
 import com.localskydive.agent.accessibility.StateSummary
 import com.localskydive.agent.memory.SkillMemoryStore
 import kotlinx.coroutines.Dispatchers
@@ -54,6 +56,13 @@ data class VlmResponse(
     val wasTruncated: Boolean = false
 )
 
+data class TextCompletionResult(
+    val content: String = "",
+    val error: String = "",
+    val elapsedMs: Long = 0L,
+    val thinkingNotice: String = ""
+)
+
 sealed class VlmAction {
     // Universal Android OS Tools (general superpowers — zero hardcoded commands!)
     data class ListApps(val query: String, val reason: String) : VlmAction()
@@ -72,6 +81,85 @@ sealed class VlmAction {
         val reason: String
     ) : VlmAction()
     data class ReadFile(val filename: String, val reason: String) : VlmAction()
+    data class ListDownloads(val query: String = "", val ext: String = "", val reason: String = "") : VlmAction()
+    data class ReadDocument(
+        val file: String,
+        val question: String = "",
+        val maxPages: Int = 10,
+        val richLayout: Boolean = false,
+        val engine: String = "auto",
+        val saveTo: String = "",
+        val reason: String = ""
+    ) : VlmAction()
+    data class OcrScreen(
+        val engine: String = "auto",
+        val mode: String = "document",
+        val reason: String = ""
+    ) : VlmAction()
+    data class SearchHistory(val query: String, val reason: String = "") : VlmAction()
+    // Thinking Brain v3 — Level 1
+    data class AskUser(
+        val question: String,
+        val options: List<String> = emptyList(),
+        val allowFreeText: Boolean = true,
+        val reason: String = ""
+    ) : VlmAction()
+    data class ListSkills(val query: String = "", val reason: String = "") : VlmAction()
+    data class ReadSkill(val name: String, val reason: String = "") : VlmAction()
+    data class SaveSkill(
+        val name: String,
+        val description: String = "",
+        val content: String,
+        val apps: List<String> = emptyList(),
+        val reason: String = ""
+    ) : VlmAction()
+    data class Reflect(val reason: String = "") : VlmAction()
+    // Thinking Brain v3 — Level 2
+    data class ReadArtifact(
+        val id: String,
+        val offset: Int = 0,
+        val length: Int = 6000,
+        val reason: String = ""
+    ) : VlmAction()
+    data class ToolBatch(
+        val calls: List<VlmAction>,
+        val reason: String = ""
+    ) : VlmAction()
+    data class WebSearch(
+        val query: String,
+        val maxResults: Int = 5,
+        val reason: String = ""
+    ) : VlmAction()
+    data class FetchUrl(
+        val url: String,
+        val maxChars: Int = 10_000,
+        val reason: String = ""
+    ) : VlmAction()
+    data class VaultLookup(
+        val query: String,
+        val reason: String = ""
+    ) : VlmAction()
+    // Thinking Brain v3 — Level 3 (Rootless PRoot/Python Sandbox)
+    data class RunPython(
+        val code: String,
+        val timeoutSec: Int = SandboxCommandPolicy.DEFAULT_TIMEOUT_SEC,
+        val reason: String = ""
+    ) : VlmAction()
+    data class RunLinux(
+        val command: String,
+        val timeoutSec: Int = SandboxCommandPolicy.DEFAULT_TIMEOUT_SEC,
+        val reason: String = ""
+    ) : VlmAction()
+    data class SandboxExport(
+        val srcPath: String,
+        val destFilename: String = "",
+        val reason: String = ""
+    ) : VlmAction()
+    data class DelegateHarness(
+        val driver: String = "dsh",
+        val task: String,
+        val reason: String = ""
+    ) : VlmAction()
     data class PickItems(
         val title: String,
         val sourceFile: String,
@@ -1043,7 +1131,9 @@ class LocalVlmClient {
         inkSink: InkStrokeSink? = null,
         inkStyle: InkStyle = InkStyle.DEFAULT,
         canvasStylusRouteEnabled: Boolean = false,
-        stylusReady: Boolean = false
+        stylusReady: Boolean = false,
+        livingPlanPrompt: String = "",
+        skillsIndexPrompt: String = ""
     ): VlmResponse = withContext(Dispatchers.IO) {
         if (NanoPolicy.isNanoTarget(baseUrl, modelName)) {
             return@withContext decideWithGeminiNano(userGoal, snapshot, history, sanitizePromptInjection)
@@ -1090,6 +1180,17 @@ OS Tools (PREFER these over manual tapping whenever faster!):
 - {"action":"clipboard","op":"read|write","text":"...","reason":"..."}
 - {"action":"write_file","filename":"notes.txt","content":"line1\nline2","append":true,"scroll_after":"down","reason":"..."} (saves unique lines to Downloads/LocalSkydive/; set "scroll_after":"down" ONLY for multi-page scrollable lists, omit it for single-screen summaries!)
 - {"action":"read_file","filename":"friends.txt","reason":"..."}
+- {"action":"list_downloads","query":"","ext":"pdf","reason":"..."} (instantly lists newest files in Android Downloads)
+- {"action":"read_document","file":"latest pdf","question":"...","max_pages":10,"rich_layout":false,"engine":"auto|nuqta|onnx|deepseek","save_to":"","reason":"..."} (reads PDF/DOCX/TXT/Image in 1 step; pass "save_to":"output.txt" or "auto" to save full untruncated text directly to Downloads)
+- {"action":"ocr_screen","engine":"auto|onnx|nuqta","mode":"screen|document","reason":"..."} (local offline OCR with coordinates)
+- {"action":"ask_user","question":"...","options":["Option A","Option B"],"allow_free_text":true,"reason":"..."} (asks the user a quick clarifying question in a floating card)
+- {"action":"list_skills","query":"","reason":"..."} | {"action":"read_skill","name":"...","reason":"..."} | {"action":"save_skill","name":"...","description":"...","content":"...","apps":[],"reason":"..."}
+- {"action":"reflect","reason":"..."} (triggers structured self-critique when stuck)
+- {"action":"read_artifact","id":"art_1","offset":0,"length":6000,"reason":"..."}
+- {"action":"tool_batch","calls":[{"action":"list_downloads","ext":"pdf"},{"action":"web_search","query":"..."}],"reason":"..."} (runs 1..4 read-only background tools concurrently)
+- {"action":"web_search","query":"...","max_results":5,"reason":"..."} | {"action":"fetch_url","url":"https://...","max_chars":10000,"reason":"..."}
+- {"action":"vault_lookup","query":"...","reason":"..."} (reads encrypted personal vault)
+- {"action":"run_python","code":"...","timeout_sec":30,"reason":"..."} | {"action":"run_linux","command":"...","timeout_sec":30,"reason":"..."} | {"action":"sandbox_export","src_path":"/workspace/file.xlsx","dest_filename":"file.xlsx","reason":"..."} | {"action":"delegate_harness","driver":"dsh","task":"...","reason":"..."}
 - {"action":"pick_items","title":"...","source_file":"friends.txt","multi_select":true,"confirm_label":"...","reason":"..."} (opens a native searchable multi-select popup and returns ONLY the user's chosen items! Pass "source_file" to load a saved file directly WITHOUT copying its lines, or "items":["a","b"] for short inline lists. NEVER generate HTML/JS files for user selection!)
 - {"action":"set_alarm","hour":7,"minute":30,"message":"...","reason":"..."} | {"action":"set_timer","seconds":300,"message":"...","reason":"..."}
 - {"action":"create_calendar_event","title":"...","description":"...","location":"...","start_millis":0,"reason":"..."}
@@ -1130,35 +1231,7 @@ Rules:
 
         val maxElements = if (isExternal) 110 else 50
         val hasStepSummaries = deepReadEnabled && stepSummaries.isNotEmpty()
-        val historyBlock = if (history.isEmpty()) {
-            "None"
-        } else {
-            // When deterministic StepSummaries are active, skip redundant older raw GUI echoes
-            // (tap_element/scroll/back/...) while preserving tool outputs, warnings, ledger notes
-            // and the very latest entry so prompts stay lean and never double-count history.
-            val rawGuiPrefixes = listOf(
-                "tap_element(", "tap(", "long_press(", "drag(", "scroll(", "type(", "press_key(", "back", "home"
-            )
-            val filtered = if (hasStepSummaries) {
-                history.filterIndexed { idx, entry ->
-                    idx == history.lastIndex || rawGuiPrefixes.none { p ->
-                        entry == p || entry.startsWith(p)
-                    }
-                }
-            } else {
-                history
-            }
-            val recent = filtered.takeLast(6)
-            recent.mapIndexed { idx, entry ->
-                val isLatest = idx == recent.lastIndex
-                val cap = when {
-                    isLatest && hasStepSummaries -> 1800
-                    isLatest -> 2200
-                    else -> 260
-                }
-                if (entry.length > cap) entry.take(cap) + "...[older entry trimmed]" else entry
-            }.joinToString("\n")
-        }
+        val historyBlock = buildHistoryPromptBlock(history, hasStepSummaries)
         val stateLine = if (deepReadEnabled) StateSummary.stateLine(snapshot) else ""
         val stepSummaryBlock = if (hasStepSummaries) {
             "Step summaries (deterministic host-verified results of earlier steps — use these instead of re-reading raw history):\n" +
@@ -1177,8 +1250,14 @@ Rules:
         val userText = buildString {
             if (stateLine.isNotBlank()) appendLine(stateLine)
             appendLine("Goal: $userGoal")
+            if (livingPlanPrompt.isNotBlank()) {
+                appendLine(livingPlanPrompt)
+            }
+            if (skillsIndexPrompt.isNotBlank()) {
+                appendLine(skillsIndexPrompt)
+            }
             if (pinnedContext.isNotBlank()) {
-                // Never truncated: Task Ledger + selected targets + recent sessions live here.
+                // Never truncated: Task Ledger + selected targets + pinned facts + artifacts live here.
                 appendLine("Pinned task context (persistent — DO NOT FORGET):")
                 appendLine(pinnedContext)
             }
@@ -1196,23 +1275,37 @@ Rules:
         }
 
         val includeImg = sendImage && !screenshotBase64.isNullOrBlank()
-        val messages = JSONArray().apply {
-            put(JSONObject().put("role", "system").put("content", systemPrompt))
-            if (includeImg) {
-                val userContent = JSONArray().apply {
-                    put(JSONObject().put("type", "text").put("text", userText))
-                    put(
-                        JSONObject()
-                            .put("type", "image_url")
-                            .put(
-                                "image_url",
-                                JSONObject().put("url", "data:image/jpeg;base64,$screenshotBase64")
-                            )
-                    )
+        val messages = if (isExternal && history.isNotEmpty()) {
+            val structuredUserText = userText.replace(
+                "History & tool outputs:\n$historyBlock",
+                "History & tool outputs: (recent turns are sent below; older turns are compacted into pinned blocks and art_N artifacts)"
+            )
+            buildStructuredMessages(
+                systemPrompt = systemPrompt,
+                userText = structuredUserText,
+                history = history,
+                isExternal = true,
+                screenshotBase64 = if (includeImg) screenshotBase64 else null
+            )
+        } else {
+            JSONArray().apply {
+                put(JSONObject().put("role", "system").put("content", systemPrompt))
+                if (includeImg) {
+                    val userContent = JSONArray().apply {
+                        put(JSONObject().put("type", "text").put("text", userText))
+                        put(
+                            JSONObject()
+                                .put("type", "image_url")
+                                .put(
+                                    "image_url",
+                                    JSONObject().put("url", "data:image/jpeg;base64,$screenshotBase64")
+                                )
+                        )
+                    }
+                    put(JSONObject().put("role", "user").put("content", userContent))
+                } else {
+                    put(JSONObject().put("role", "user").put("content", userText))
                 }
-                put(JSONObject().put("role", "user").put("content", userContent))
-            } else {
-                put(JSONObject().put("role", "user").put("content", userText))
             }
         }
 
@@ -1648,6 +1741,362 @@ Never output coordinates or element indexes. Never claim an action was done. Nev
         return markers.any { lower.contains(it) }
     }
 
+    suspend fun completeTextOnly(
+        baseUrl: String,
+        modelName: String,
+        apiKey: String,
+        isExternal: Boolean = false,
+        systemPrompt: String,
+        userPrompt: String,
+        thinkingLevelId: String = ThinkingPolicy.Level.OFF.id,
+        maxTokens: Int = 0
+    ): TextCompletionResult = withContext(Dispatchers.IO) {
+        val started = System.currentTimeMillis()
+        val limit = if (maxTokens > 0) maxTokens
+            else if (isExternal) OutputBudgetPolicy.PLANNER_EXTERNAL_LIMIT else OutputBudgetPolicy.PLANNER_LOCAL_LIMIT
+        if (ChatGptResponses.isResponsesBase(baseUrl)) {
+            val bearer = OAuthCredentialHolder.chatGptBearer(apiKey)
+            if (bearer.isBlank()) {
+                return@withContext TextCompletionResult(error = "ChatGPT OAuth session missing", elapsedMs = System.currentTimeMillis() - started)
+            }
+            val body = chatGptTransport.buildBody(
+                model = modelName,
+                instructions = systemPrompt,
+                inputText = userPrompt,
+                stream = true,
+                maxOutputTokens = null
+            )
+            val reply = chatGptTransport.execute(
+                ChatGptResponses.RESPONSES_URL,
+                bearer,
+                body,
+                strictMode = false
+            )
+            val elapsed = reply.elapsedMs.takeIf { it > 0 } ?: (System.currentTimeMillis() - started)
+            return@withContext if (reply.error.isNotBlank()) {
+                TextCompletionResult(error = reply.error.take(200), elapsedMs = elapsed)
+            } else {
+                TextCompletionResult(content = reply.text.trim(), elapsedMs = elapsed)
+            }
+        }
+        val endpoint = buildChatEndpoint(baseUrl)
+        val thinkingSpec = ThinkingPolicy.plan(baseUrl, modelName, isExternal, thinkingLevelId)
+        val isGemini = thinkingSpec.provider == ThinkingPolicy.Provider.GEMINI
+        val messages = JSONArray().apply {
+            put(JSONObject().put("role", "system").put("content", systemPrompt))
+            put(JSONObject().put("role", "user").put("content", userPrompt))
+        }
+        try {
+            val payload = JSONObject().apply {
+                put("model", modelName)
+                put("messages", messages)
+                if (limit > 0) put("max_tokens", limit)
+                if (!isGemini) put("temperature", 0.1)
+                if (!isExternal) {
+                    put("cache_prompt", true)
+                    put("slot_id", 0)
+                }
+                putThinkingFields(this, thinkingSpec, thinkingSpec.effort, true)
+            }
+            val reqBuilder = Request.Builder()
+                .url(endpoint)
+                .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+            if (apiKey.isNotBlank()) reqBuilder.header("Authorization", "Bearer ${apiKey.trim()}")
+            client.newCall(reqBuilder.build()).execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                val elapsed = System.currentTimeMillis() - started
+                if (!resp.isSuccessful) {
+                    return@withContext TextCompletionResult(error = "HTTP ${resp.code}: ${bodyStr.take(160)}", elapsedMs = elapsed)
+                }
+                val root = JSONObject(bodyStr)
+                val msg = root.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")
+                val text = msg?.optString("content", "").orEmpty().trim()
+                TextCompletionResult(content = text, elapsedMs = elapsed)
+            }
+        } catch (e: Exception) {
+            TextCompletionResult(error = e.message?.take(160) ?: e.javaClass.simpleName, elapsedMs = System.currentTimeMillis() - started)
+        }
+    }
+
+    internal fun buildHistoryPromptBlock(history: List<String>, hasStepSummaries: Boolean): String {
+        if (history.isEmpty()) return "None"
+        val rawGuiPrefixes = listOf(
+            "tap_element(", "tap(", "long_press(", "drag(", "scroll(", "type(", "press_key(", "back", "home"
+        )
+        fun isRetryCorrection(entry: String): Boolean =
+            entry.startsWith("Previous response ") ||
+                entry.startsWith("Previous reply ") ||
+                entry.startsWith("Previous model ")
+        val filtered = history.filterIndexed { idx, entry ->
+            val isLast = idx == history.lastIndex
+            if (isLast) true
+            else if (isRetryCorrection(entry)) false
+            else if (hasStepSummaries && rawGuiPrefixes.any { p -> entry == p || entry.startsWith(p) }) false
+            else true
+        }
+        val recent = filtered.takeLast(6)
+        return recent.mapIndexed { idx, entry ->
+            val isLatest = idx == recent.lastIndex
+            val isReadSkill = entry.startsWith("Tool(read_skill ")
+            val isLongDocTool = entry.startsWith("Tool(read_document ") ||
+                entry.startsWith("Tool(ocr_screen ") ||
+                entry.startsWith("Tool(read_file ") ||
+                entry.startsWith("Tool(read_artifact ") ||
+                entry.startsWith("Tool(tool_batch ") ||
+                entry.startsWith("Tool(fetch_url ") ||
+                entry.startsWith("Tool(run_python ") ||
+                entry.startsWith("Tool(run_linux ")
+            val cap = when {
+                isLatest && isReadSkill -> 4500
+                isLatest && isLongDocTool -> 16_000
+                isLatest && hasStepSummaries -> 1800
+                isLatest -> 2200
+                entry.startsWith("Tool(") -> 420
+                else -> 260
+            }
+            if (entry.length > cap) {
+                val suffix = if (isLatest) "...[trimmed to fit prompt]" else "...[older entry trimmed]"
+                entry.take(cap) + suffix
+            } else entry
+        }.joinToString("\n")
+    }
+
+    internal fun buildStructuredMessages(
+        systemPrompt: String,
+        userText: String,
+        history: List<String>,
+        isExternal: Boolean,
+        maxPromptTokens: Int = OutputBudgetPolicy.STRUCTURED_CONTEXT_MAX_TOKENS,
+        maxRecentTurns: Int = 4,
+        screenshotBase64: String? = null
+    ): JSONArray {
+        val messages = JSONArray()
+        messages.put(JSONObject().put("role", "system").put("content", systemPrompt))
+
+        fun putTextMessage(role: String, text: String) {
+            messages.put(JSONObject().put("role", role).put("content", text))
+        }
+
+        fun putUserWithImage(text: String) {
+            if (screenshotBase64.isNullOrBlank()) {
+                putTextMessage("user", text)
+                return
+            }
+            val userContent = JSONArray().apply {
+                put(JSONObject().put("type", "text").put("text", text))
+                put(
+                    JSONObject()
+                        .put("type", "image_url")
+                        .put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$screenshotBase64"))
+                )
+            }
+            messages.put(JSONObject().put("role", "user").put("content", userContent))
+        }
+
+        if (!isExternal) {
+            putUserWithImage(userText)
+            return messages
+        }
+
+        val clean = history.filter {
+            it.isNotBlank() &&
+                !it.startsWith("Previous response ") &&
+                !it.startsWith("Previous reply ") &&
+                !it.startsWith("Previous model ")
+        }
+        val recent = if (maxRecentTurns <= 0) emptyList() else clean.takeLast(maxRecentTurns)
+        val compactedEntries = (clean.size - recent.size).coerceAtLeast(0)
+
+        fun isUserRoleEntry(entry: String): Boolean {
+            val t = entry.trimStart()
+            return t.startsWith("Tool(") ||
+                t.startsWith("WARNING") ||
+                t.startsWith("BLOCKED") ||
+                t.startsWith("SELF-REFLECTION") ||
+                t.startsWith("User ")
+        }
+
+        val turns = ArrayList<Pair<String, String>>()
+        for ((index, entry) in recent.withIndex()) {
+            val role = if (isUserRoleEntry(entry)) "user" else "assistant"
+            val isLongTool = entry.startsWith("Tool(read_document ") ||
+                entry.startsWith("Tool(ocr_screen ") ||
+                entry.startsWith("Tool(read_file ") ||
+                entry.startsWith("Tool(run_python ") ||
+                entry.startsWith("Tool(fetch_url ") ||
+                entry.startsWith("Tool(read_artifact ")
+            val cap = when {
+                index == recent.lastIndex && isLongTool -> 12_000
+                index == recent.lastIndex -> 2_000
+                else -> 900
+            }
+            val content = if (entry.length > cap) entry.take(cap) + "…" else entry
+            val last = turns.lastOrNull()
+            if (last != null && last.first == role) {
+                turns[turns.size - 1] = role to (last.second + "\n" + content)
+            } else {
+                turns.add(role to content)
+            }
+        }
+
+        fun estimateTokens(text: String): Int = (text.length + 3) / 4
+        var used = estimateTokens(systemPrompt) + estimateTokens(userText)
+        for ((_, text) in turns) used += estimateTokens(text)
+        val kept = turns.toMutableList()
+        var droppedTurns = 0
+        while (kept.isNotEmpty() && maxPromptTokens > 0 && used > maxPromptTokens) {
+            val removed = kept.removeAt(0)
+            used -= estimateTokens(removed.second)
+            droppedTurns++
+        }
+
+        val trailingUserText = if (kept.lastOrNull()?.first == "user") {
+            kept.removeAt(kept.lastIndex).second
+        } else ""
+
+        for ((role, text) in kept) putTextMessage(role, text)
+
+        val compacted = compactedEntries + droppedTurns
+        val baseUserText = if (trailingUserText.isNotBlank()) {
+            "Recent tool/step outputs:\n$trailingUserText\n\n$userText"
+        } else userText
+        val finalText = if (compacted > 0) {
+            baseUserText + "\n\nCOMPACTED CONTEXT: $compacted earlier step(s) were folded into pinned blocks and art_N artifacts."
+        } else baseUserText
+        putUserWithImage(finalText)
+        return messages
+    }
+
+    internal fun stripBeforeLastThinkingEndTag(raw: String): String {
+        val markers = listOf("</think>", "<｜end▁of▁thinking｜>", "<|end_of_thinking|>", "</thought>")
+        var bestEnd = -1
+        for (marker in markers) {
+            val idx = raw.lastIndexOf(marker, ignoreCase = true)
+            if (idx >= 0) {
+                val endPos = idx + marker.length
+                if (endPos > bestEnd) bestEnd = endPos
+            }
+        }
+        if (bestEnd < 0) return raw
+        val after = raw.substring(bestEnd).trim()
+        return if (after.isNotBlank() &&
+            (convertDsmlToJsonIfNeeded(after) != null || extractActionJsonFromText(after) != null)
+        ) after else raw
+    }
+
+    internal fun extractWorkingNote(raw: String): String {
+        if (raw.isBlank()) return ""
+        val effective = stripBeforeLastThinkingEndTag(raw)
+        val dsml = convertDsmlToJsonIfNeeded(effective)
+        val candidate = extractActionJsonFromText(dsml ?: effective) ?: return ""
+        return try {
+            val obj = JSONObject(repairMalformedJson(candidate))
+            val rawNote = obj.optString("note", "")
+                .ifBlank { obj.optString("memory", "") }
+                .ifBlank { obj.optString("findings", "") }
+            rawNote.replace(Regex("""\s+"""), " ").trim().take(260)
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    internal fun extractPlanUpdate(raw: String): PlanDelta? {
+        if (raw.isBlank()) return null
+        val effective = stripBeforeLastThinkingEndTag(raw)
+        val dsml = convertDsmlToJsonIfNeeded(effective)
+        val candidate = extractActionJsonFromText(dsml ?: effective) ?: return null
+        return try {
+            val obj = JSONObject(repairMalformedJson(candidate))
+            var plan: List<String>? = null
+            if (obj.has("plan")) {
+                val arr = obj.optJSONArray("plan")
+                if (arr != null) {
+                    val titles = ArrayList<String>()
+                    for (i in 0 until arr.length()) {
+                        val item = arr.opt(i)?.takeIf { it != JSONObject.NULL }?.toString().orEmpty()
+                        val clean = LivingPlan.cleanStepTitle(item)
+                        if (clean.isNotBlank()) titles.add(clean)
+                        if (titles.size >= LivingPlan.MAX_STEPS) break
+                    }
+                    if (titles.isNotEmpty()) plan = titles
+                } else if (obj.opt("plan") is String) {
+                    val txt = obj.optString("plan", "")
+                    val titles = txt.lines().map { LivingPlan.cleanStepTitle(it) }
+                        .filter { it.isNotBlank() }.take(LivingPlan.MAX_STEPS)
+                    if (titles.isNotEmpty()) plan = titles
+                }
+            }
+            val done = ArrayList<Int>()
+            fun addDoneIndex(value: Any?) {
+                val idx = when (value) {
+                    is Number -> value.toInt()
+                    is String -> value.trim().toIntOrNull()
+                    else -> null
+                }
+                if (idx != null && idx in 1..LivingPlan.MAX_STEPS && !done.contains(idx)) done.add(idx)
+            }
+            when (val rawDone = obj.opt("plan_done")) {
+                is JSONArray -> for (i in 0 until rawDone.length()) addDoneIndex(rawDone.opt(i))
+                null -> {}
+                else -> addDoneIndex(rawDone)
+            }
+            val current = when (val rawCur = obj.opt("plan_current")) {
+                is Number -> rawCur.toInt()
+                is String -> rawCur.trim().toIntOrNull()
+                else -> null
+            }?.takeIf { it in 1..LivingPlan.MAX_STEPS }
+            val evidence = obj.optString("plan_evidence", "").trim()
+                .replace(Regex("""\s+"""), " ")
+                .take(LivingPlan.MAX_EVIDENCE_CHARS)
+            val delta = PlanDelta(plan = plan, done = done, current = current, evidence = evidence)
+            if (delta.isEmpty) null else delta
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun parseOptionList(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        val out = ArrayList<String>()
+        for (i in 0 until arr.length()) {
+            val v = arr.opt(i) ?: continue
+            if (v == JSONObject.NULL) continue
+            val text = if (v is JSONObject) v.optString("label", v.optString("text", v.optString("title", ""))) else v.toString()
+            if (text.isNotBlank()) out.add(text)
+        }
+        return out
+    }
+
+    private fun parseFlexInt(obj: JSONObject, vararg keys: String): Int {
+        for (k in keys) {
+            if (!obj.has(k)) continue
+            val v = obj.opt(k)
+            val parsed = when (v) {
+                is Number -> v.toInt()
+                is String -> v.trim().toIntOrNull()
+                else -> null
+            }
+            if (parsed != null) return parsed
+        }
+        return 0
+    }
+
+    private fun expandBatchCall(el: JSONObject): JSONObject {
+        if (el.has("action")) return el
+        val name = el.optString("name", el.optString("tool", "")).trim()
+        if (name.isBlank()) return el
+        val out = JSONObject().put("action", name)
+        val args = el.optJSONObject("arguments") ?: el.optJSONObject("args") ?: el.optJSONObject("params")
+        if (args != null) {
+            val it = args.keys()
+            while (it.hasNext()) {
+                val k = it.next()
+                out.put(k, args.opt(k))
+            }
+        }
+        return out
+    }
+
     internal fun parseActionJson(
         raw: String,
         screenW: Int,
@@ -1664,10 +2113,11 @@ Never output coordinates or element indexes. Never claim an action was done. Nev
             )
         }
 
-        val dsmlRecovered = convertDsmlToJsonIfNeeded(raw)
+        val effectiveRaw = stripBeforeLastThinkingEndTag(raw)
+        val dsmlRecovered = convertDsmlToJsonIfNeeded(effectiveRaw)
         val fenceStripped = Regex("""```(?:json)?\s*([\s\S]*?)\s*```""", RegexOption.IGNORE_CASE)
-            .find(dsmlRecovered ?: raw)?.groupValues?.getOrNull(1)
-        val cleaned = (fenceStripped ?: (dsmlRecovered ?: raw))
+            .find(dsmlRecovered ?: effectiveRaw)?.groupValues?.getOrNull(1)
+        val cleaned = (fenceStripped ?: (dsmlRecovered ?: effectiveRaw))
             .removePrefix("```json")
             .removePrefix("```")
             .removeSuffix("```")
@@ -1731,6 +2181,170 @@ Never output coordinates or element indexes. Never claim an action was done. Nev
                     filename = obj.optString("filename", obj.optString("file", "")),
                     reason = reason
                 )
+                "list_downloads", "downloads", "find_downloads" -> VlmAction.ListDownloads(
+                    query = obj.optString("query", obj.optString("q", "")).trim(),
+                    ext = obj.optString("ext", obj.optString("type", "")).trim(),
+                    reason = reason
+                )
+                "read_document", "read_pdf", "extract_pdf", "parse_document", "parse_file" -> {
+                    val fileRef = obj.optString("file", obj.optString("filename", obj.optString("path", "latest"))).trim()
+                    val saveToRef = obj.optString("save_to", obj.optString("saveTo", obj.optString("output_file", ""))).trim()
+                    VlmAction.ReadDocument(
+                        file = fileRef.ifBlank { "latest" },
+                        question = obj.optString("question", obj.optString("prompt", "")).trim(),
+                        maxPages = obj.optInt("max_pages", 10).coerceIn(1, 20),
+                        richLayout = obj.optBoolean("rich_layout", false),
+                        engine = obj.optString("engine", "auto").trim(),
+                        saveTo = saveToRef,
+                        reason = reason
+                    )
+                }
+                "ocr_screen", "ocr", "extract_screen_text" -> VlmAction.OcrScreen(
+                    engine = obj.optString("engine", "auto").trim(),
+                    mode = obj.optString("mode", "document").trim(),
+                    reason = reason
+                )
+                "search_history", "search_chats", "search_chat_history", "find_history" -> {
+                    val q = obj.optString("query", obj.optString("q", "")).trim()
+                    if (q.isBlank()) VlmAction.Error("search_history requires query")
+                    else VlmAction.SearchHistory(q, reason)
+                }
+                "ask_user", "clarify", "ask_clarification", "confirm_with_user" -> {
+                    val q = obj.optString("question", obj.optString("prompt", obj.optString("text", ""))).trim()
+                    if (q.isBlank()) {
+                        VlmAction.Error("ask_user requires question text")
+                    } else {
+                        val opts = parseOptionList(obj.optJSONArray("options"))
+                            .map { it.trim() }
+                            .filter { it.isNotBlank() }
+                            .take(AskUserPolicy.MAX_OPTIONS)
+                        VlmAction.AskUser(
+                            question = q,
+                            options = opts,
+                            allowFreeText = obj.optBoolean("allow_free_text", obj.optBoolean("allow_freetext", obj.optBoolean("free_text", true))),
+                            reason = reason
+                        )
+                    }
+                }
+                "list_skills", "skills_list", "list_skill" -> VlmAction.ListSkills(
+                    query = obj.optString("query", obj.optString("q", obj.optString("text", ""))).trim(),
+                    reason = reason
+                )
+                "read_skill", "load_skill", "open_skill", "get_skill" -> {
+                    val name = obj.optString("name", obj.optString("skill", obj.optString("skill_name", obj.optString("id", "")))).trim()
+                    if (name.isBlank()) VlmAction.Error("read_skill requires name")
+                    else VlmAction.ReadSkill(name, reason)
+                }
+                "save_skill", "learn_skill", "write_skill", "create_skill" -> {
+                    val name = obj.optString("name", obj.optString("skill", obj.optString("skill_name", ""))).trim()
+                    val content = obj.optString("content", obj.optString("body", obj.optString("text", obj.optString("markdown", "")))).trim()
+                    val description = obj.optString("description", obj.optString("desc", "")).trim()
+                    val apps = ArrayList<String>()
+                    val appsArr = obj.optJSONArray("apps")
+                    if (appsArr != null) {
+                        for (i in 0 until appsArr.length()) {
+                            val v = appsArr.opt(i)
+                            if (v != null && v != JSONObject.NULL) apps.add(v.toString().trim())
+                        }
+                    } else {
+                        val appsStr = obj.optString("apps", obj.optString("app", "")).trim()
+                        if (appsStr.isNotEmpty()) apps.addAll(appsStr.split(',', '،', ' ', ';').map { it.trim() }.filter { it.isNotEmpty() })
+                    }
+                    if (name.isBlank() || content.isBlank()) VlmAction.Error("save_skill requires name and content")
+                    else VlmAction.SaveSkill(name = name, description = description, content = content, apps = apps.filter { it.isNotBlank() }.distinct().take(8), reason = reason)
+                }
+                "reflect", "self_reflect", "self_reflection", "rethink", "critique" ->
+                    VlmAction.Reflect(obj.optString("reason", ""))
+                "read_artifact", "get_artifact", "open_artifact" -> {
+                    val id = obj.optString("id", obj.optString("artifact", obj.optString("artifact_id", obj.optString("name", "")))).trim()
+                    if (id.isBlank()) VlmAction.Error("read_artifact requires id (e.g. art_1)")
+                    else VlmAction.ReadArtifact(
+                        id = id,
+                        offset = obj.optInt("offset", 0).coerceAtLeast(0),
+                        length = obj.optInt("length", 6000).coerceIn(1, 12_000),
+                        reason = reason
+                    )
+                }
+                "tool_batch", "batch", "parallel_tools", "multi_tool", "batch_tools" -> {
+                    val arr = obj.optJSONArray("calls") ?: obj.optJSONArray("tools") ?: obj.optJSONArray("actions")
+                    val calls = ArrayList<VlmAction>()
+                    val errors = ArrayList<String>()
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val el = arr.opt(i) ?: continue
+                            val callJson: JSONObject? = when (el) {
+                                is JSONObject -> expandBatchCall(el)
+                                is String -> {
+                                    val t = el.trim()
+                                    when {
+                                        t.startsWith("{") -> try { JSONObject(repairMalformedJson(t)) } catch (_: Exception) { null }
+                                        t.isNotBlank() -> JSONObject().put("action", t)
+                                        else -> null
+                                    }
+                                }
+                                else -> null
+                            }
+                            if (callJson == null) { errors.add("call#$i invalid"); continue }
+                            val parsedCall = parseActionJson(callJson.toString(), screenW, screenH, strictJsonMode, inkStyle = inkStyle)
+                            if (parsedCall is VlmAction.Error) errors.add("call#$i: ${parsedCall.message.take(100)}")
+                            else calls.add(parsedCall)
+                        }
+                    }
+                    when {
+                        calls.isEmpty() && errors.isEmpty() -> VlmAction.Error("tool_batch requires calls array (1..4)")
+                        errors.isNotEmpty() && calls.isEmpty() -> VlmAction.Error("tool_batch invalid (${errors.first()})")
+                        calls.isEmpty() -> VlmAction.Error("tool_batch empty")
+                        calls.size > ToolBatchPolicy.MAX_CALLS -> VlmAction.Error("tool_batch supports at most ${ToolBatchPolicy.MAX_CALLS} calls")
+                        else -> VlmAction.ToolBatch(calls = calls, reason = reason)
+                    }
+                }
+                "web_search", "search_web", "websearch", "web_lookup" -> {
+                    val q = obj.optString("query", obj.optString("q", obj.optString("text", ""))).trim()
+                    if (q.isBlank()) VlmAction.Error("web_search requires query")
+                    else VlmAction.WebSearch(query = q, maxResults = obj.optInt("max_results", obj.optInt("maxResults", obj.optInt("count", 5))).coerceIn(1, 10), reason = reason)
+                }
+                "fetch_url", "read_url", "http_get", "get_url" -> {
+                    val url = obj.optString("url", obj.optString("uri", "")).trim()
+                    if (url.isBlank()) VlmAction.Error("fetch_url requires url")
+                    else VlmAction.FetchUrl(url = url, maxChars = obj.optInt("max_chars", obj.optInt("maxChars", 10_000)).coerceIn(500, 50_000), reason = reason)
+                }
+                "vault_lookup", "vault", "lookup_vault", "personal_vault" -> {
+                    val q = obj.optString("query", obj.optString("q", obj.optString("key", obj.optString("text", "")))).trim()
+                    VlmAction.VaultLookup(query = q, reason = reason)
+                }
+                "run_python", "python", "python_exec", "execute_python" -> {
+                    val code = obj.optString("code", obj.optString("script", obj.optString("source", obj.optString("python", ""))))
+                    if (code.isBlank()) VlmAction.Error("run_python requires code")
+                    else VlmAction.RunPython(
+                        code = code,
+                        timeoutSec = SandboxCommandPolicy.effectiveTimeoutSec(parseFlexInt(obj, "timeout_sec", "timeoutSec", "timeout")),
+                        reason = reason
+                    )
+                }
+                "run_linux", "linux", "run_sh", "sh_command" -> {
+                    val cmd = obj.optString("command", obj.optString("cmd", obj.optString("script", obj.optString("code", "")))).trim()
+                    if (cmd.isBlank()) VlmAction.Error("run_linux requires command")
+                    else VlmAction.RunLinux(
+                        command = cmd,
+                        timeoutSec = SandboxCommandPolicy.effectiveTimeoutSec(parseFlexInt(obj, "timeout_sec", "timeoutSec", "timeout")),
+                        reason = reason
+                    )
+                }
+                "sandbox_export", "export_file", "export" -> {
+                    val src = obj.optString("src_path", obj.optString("src", obj.optString("path", obj.optString("file", "")))).trim()
+                    if (src.isBlank()) VlmAction.Error("sandbox_export requires src_path")
+                    else VlmAction.SandboxExport(
+                        srcPath = src,
+                        destFilename = obj.optString("dest_filename", obj.optString("dest", obj.optString("filename", obj.optString("name", "")))).trim(),
+                        reason = reason
+                    )
+                }
+                "delegate_harness", "harness", "delegate" -> {
+                    val driver = obj.optString("driver", obj.optString("harness", obj.optString("runner", "dsh"))).trim()
+                    val task = obj.optString("task", obj.optString("prompt", obj.optString("text", ""))).trim()
+                    if (task.isBlank()) VlmAction.Error("delegate_harness requires task")
+                    else VlmAction.DelegateHarness(driver = driver.ifBlank { "dsh" }, task = task, reason = reason)
+                }
                 "pick_items", "select_items", "choose_items", "ask_user_select", "multi_select" -> {
                     val title = obj.optString("title", obj.optString("prompt", "اختر من القائمة")).trim()
                     val sourceFile = obj.optString("source_file", obj.optString("filename", obj.optString("file", ""))).trim()

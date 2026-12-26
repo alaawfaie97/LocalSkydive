@@ -36,4 +36,8 @@
     <color name="badge_amber_bg">#22F59E0B</color>
     <color name="badge_red_bg">#22EF4444</color>
     <color name="badge_blue_bg">#223B82F6</color>
+    <color name="obsidian_primary">#8ED5FF</color>
+    <color name="obsidian_on_primary">#00354A</color>
+    <color name="obsidian_primary_container">#38BDF8</color>
+    <color name="obsidian_nav_pill">#1E3A4C</color>
 </resources>

@@ -31,6 +31,15 @@ data class ExternalMcpTool(
     val inputSchemaJson: String = "{}"
 )
 
+/** نتيجة فحص صحة خادم MCP (4.4): زمن الاستجابة · عدد الأدوات · إصدار البروتوكول · آخر خطأ. */
+data class McpProbeResult(
+    val ok: Boolean,
+    val latencyMs: Long,
+    val toolCount: Int,
+    val protocolVersion: String = "",
+    val error: String = ""
+)
+
 /**
  * Lightweight Streamable-HTTP MCP client so LocalSkydive's AI agent can discover and invoke tools
  * exposed by external MCP servers (Operit / Mobilerun / OpenMinis style).
@@ -189,6 +198,62 @@ object ExternalMcpClient {
         return allTools
     }
 
+    /**
+     * Thinking Brain v3 — Level 2 (4.4): فحص صحة خادم MCP — initialize + tools/list مع قياس الزمن،
+     * عدد الأدوات، إصدار البروتوكول، وآخر خطأ. لا يرمي استثناءً أبداً (النتيجة تحمل الخطأ).
+     */
+    suspend fun probeServer(server: ExternalMcpServer): McpProbeResult = withContext(Dispatchers.IO) {
+        val started = System.currentTimeMillis()
+        try {
+            val initPayload = JSONObject()
+                .put("jsonrpc", "2.0")
+                .put("id", 1)
+                .put("method", "initialize")
+                .put(
+                    "params",
+                    JSONObject()
+                        .put("protocolVersion", LocalMcpServer.PROTOCOL_VERSION)
+                        .put("capabilities", JSONObject())
+                        .put("clientInfo", JSONObject().put("name", "LocalSkydive").put("version", "2.1.0"))
+                )
+            val (initResp, sessionId) = postJsonRpc(server, initPayload, null)
+            val initError = initResp.optJSONObject("error")?.optString("message", "JSON-RPC error").orEmpty()
+            if (initError.isNotBlank()) {
+                return@withContext McpProbeResult(
+                    ok = false,
+                    latencyMs = System.currentTimeMillis() - started,
+                    toolCount = 0,
+                    protocolVersion = "",
+                    error = initError.take(200)
+                )
+            }
+            val protocol = initResp.optJSONObject("result")?.optString("protocolVersion", "").orEmpty()
+            val listPayload = JSONObject()
+                .put("jsonrpc", "2.0")
+                .put("id", 2)
+                .put("method", "tools/list")
+                .put("params", JSONObject())
+            val (listResp, _) = postJsonRpc(server, listPayload, sessionId)
+            val listError = listResp.optJSONObject("error")?.optString("message", "JSON-RPC error").orEmpty()
+            val toolsArr = listResp.optJSONObject("result")?.optJSONArray("tools") ?: JSONArray()
+            McpProbeResult(
+                ok = listError.isBlank(),
+                latencyMs = System.currentTimeMillis() - started,
+                toolCount = toolsArr.length(),
+                protocolVersion = protocol,
+                error = listError.take(200)
+            )
+        } catch (e: Exception) {
+            McpProbeResult(
+                ok = false,
+                latencyMs = System.currentTimeMillis() - started,
+                toolCount = 0,
+                protocolVersion = "",
+                error = e.message?.take(200) ?: e.javaClass.simpleName
+            )
+        }
+    }
+
     suspend fun callTool(
         context: Context,
         serverName: String,
@@ -206,6 +271,17 @@ object ExternalMcpClient {
             val owner = cached.firstOrNull { it.name.equals(toolName, ignoreCase = true) }
             servers.firstOrNull { it.id == owner?.serverId } ?: servers.firstOrNull()
         } ?: return@withContext ToolExecutionResult(false, "لم يتم العثور على خادم MCP '$serverName'.")
+
+        // 4.4 — بوابة allow/deny لكل أداة من مركز MCP (التعطيل صريح فقط؛ الافتراضي مسموح).
+        try {
+            if (!ManagedMcpRegistry.isToolAllowed(context, targetServer.id, toolName)) {
+                return@withContext ToolExecutionResult(
+                    false,
+                    "🔌 أداة MCP «$toolName» معطّلة من مركز MCP (تطبيق ← الأدوات ← مركز MCP)."
+                )
+            }
+        } catch (_: Throwable) {
+        }
 
         return@withContext try {
             val callPayload = JSONObject()

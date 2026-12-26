@@ -69,7 +69,23 @@ class SpeculativePlanner(
             is VlmAction.DraftEmail,
             is VlmAction.WriteFile,
             is VlmAction.ReadFile,
+            is VlmAction.ListDownloads,
+            is VlmAction.ReadDocument,
+            is VlmAction.ListSkills,
+            is VlmAction.ReadSkill,
+            is VlmAction.SaveSkill,
+            is VlmAction.AskUser,
+            is VlmAction.ReadArtifact,
+            is VlmAction.WebSearch,
+            is VlmAction.FetchUrl,
+            is VlmAction.VaultLookup,
+            is VlmAction.RunPython,
+            is VlmAction.RunLinux,
+            is VlmAction.SandboxExport,
+            is VlmAction.DelegateHarness,
+            is VlmAction.SearchHistory,
             is VlmAction.McpCall -> true
+            is VlmAction.ToolBatch -> action.calls.isNotEmpty() && action.calls.all { ToolBatchPolicy.isAllowed(it) }
             else -> false
         }
     }

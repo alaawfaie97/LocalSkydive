@@ -137,4 +137,19 @@
     <string name="ink_style_fine">Fine</string>
     <string name="ink_style_bold">Bold</string>
     <string name="canvas_stylus_toggle">Draw on Notes/PENUP canvas using Shizuku stylus gestures (falls back to floating ink page if unavailable)</string>
+
+    <!-- Thinking Brain v3 — Skills Library, MCP Hub, Personal Vault, OCR & Sandbox Studios -->
+    <string name="skills_library_title">🧠 Skills Library (SKILL.md)</string>
+    <string name="skills_library_short_title">Skills Library</string>
+    <string name="skills_library_short_desc">Built-in &amp; self-learned SKILL.md agent skills</string>
+    <string name="mcp_hub_title">🔌 Managed MCP Hub</string>
+    <string name="mcp_hub_subtitle">Manage external MCP servers, health probes, and per-tool approval policies</string>
+    <string name="mcp_hub_short_title">MCP Hub</string>
+    <string name="mcp_hub_short_desc">External MCP servers &amp; tool permissions</string>
+    <string name="vault_title">🔐 Personal Context Vault</string>
+    <string name="vault_subtitle">Android Keystore AES-256-GCM encrypted personal facts with automatic trace redaction</string>
+    <string name="vault_short_title">Personal Vault</string>
+    <string name="vault_short_desc">Encrypted profile facts &amp; document shortcuts</string>
+    <string name="sandbox_studio_short_title">Linux &amp; Python Lab</string>
+    <string name="sandbox_studio_short_desc">Rootless ARM64 PRoot + Python 3.12 sandbox</string>
 </resources>

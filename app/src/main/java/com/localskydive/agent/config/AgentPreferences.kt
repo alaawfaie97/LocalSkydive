@@ -490,6 +490,23 @@ class AgentPreferences(context: Context) {
         get() = prefs.getString(KEY_PRESET_ID, null)
         set(value) = prefs.edit().putString(KEY_PRESET_ID, value).apply()
 
+    // Thinking Brain v3 — Post-run self-learning & rootless PRoot sandbox toggles
+    var autoLearnSkillsEnabled: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_LEARN_SKILLS, true)
+        set(value) = prefs.edit().putBoolean(KEY_AUTO_LEARN_SKILLS, value).apply()
+
+    var sandboxNetworkEnabled: Boolean
+        get() = prefs.getBoolean(KEY_SANDBOX_NETWORK, false)
+        set(value) = prefs.edit().putBoolean(KEY_SANDBOX_NETWORK, value).apply()
+
+    var sandboxMountDownloads: Boolean
+        get() = prefs.getBoolean(KEY_SANDBOX_MOUNT_DOWNLOADS, false)
+        set(value) = prefs.edit().putBoolean(KEY_SANDBOX_MOUNT_DOWNLOADS, value).apply()
+
+    var sandboxAutoApprove: Boolean
+        get() = prefs.getBoolean(KEY_SANDBOX_AUTO_APPROVE, false)
+        set(value) = prefs.edit().putBoolean(KEY_SANDBOX_AUTO_APPROVE, value).apply()
+
     companion object {
         const val DEFAULT_VLM_URL = "http://127.0.0.1:8080"
         const val DEFAULT_VLM_MODEL = "sico-gui-4b"
@@ -588,5 +605,9 @@ class AgentPreferences(context: Context) {
         private const val KEY_CLIPBOARD_FALLBACK = "clipboard_fallback_enabled"
         private const val KEY_ADAPTIVE_ZOOM = "adaptive_zoom_enabled"
         private const val KEY_SCREEN_DEEP_READ = "screen_deep_read_enabled"
+        private const val KEY_AUTO_LEARN_SKILLS = "auto_learn_skills_enabled"
+        private const val KEY_SANDBOX_NETWORK = "sandbox_network_enabled"
+        private const val KEY_SANDBOX_MOUNT_DOWNLOADS = "sandbox_mount_downloads"
+        private const val KEY_SANDBOX_AUTO_APPROVE = "sandbox_auto_approve"
     }
 }

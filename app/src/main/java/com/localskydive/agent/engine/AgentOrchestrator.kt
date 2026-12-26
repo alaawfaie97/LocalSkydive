@@ -33,6 +33,9 @@ import com.localskydive.agent.ink.inkCanvasStop
 import com.localskydive.agent.ink.inkCanvasStopMessage
 import com.localskydive.agent.live.RealtimeLiveController
 import com.localskydive.agent.mcp.ExternalMcpClient
+import com.localskydive.agent.mcp.ManagedMcpRegistry
+import com.localskydive.agent.mcp.McpApprovalMode
+import com.localskydive.agent.memory.AgentSkillLibrary
 import com.localskydive.agent.memory.CachedDecision
 import com.localskydive.agent.memory.DecisionCacheKey
 import com.localskydive.agent.memory.DecisionCachePolicy
@@ -40,9 +43,11 @@ import com.localskydive.agent.memory.DecisionCacheStore
 import com.localskydive.agent.memory.LearnedStep
 import com.localskydive.agent.memory.LongTermMemoryStore
 import com.localskydive.agent.memory.MemoryCategory
+import com.localskydive.agent.memory.PersonalVaultStore
 import com.localskydive.agent.memory.SkillMemoryStore
 import com.localskydive.agent.memory.TaskLedger
 import com.localskydive.agent.memory.TaskLedgerStore
+import com.localskydive.agent.ocr.DeviceDocumentTool
 import com.localskydive.agent.overlay.AnswerFollowUpContext
 import com.localskydive.agent.overlay.EmailDraftOverlay
 import com.localskydive.agent.overlay.FloatingAnswerOverlay
@@ -52,10 +57,20 @@ import com.localskydive.agent.overlay.SkydiveOverlays
 import com.localskydive.agent.overlay.StepReviewOverlay
 import com.localskydive.agent.overlay.TapIndicatorOverlay
 import com.localskydive.agent.safety.HandoffReason
+import com.localskydive.agent.safety.PromptInjectionSanitizer
 import com.localskydive.agent.safety.SafetyGuard
+import com.localskydive.agent.safety.TraceRedactor
+import com.localskydive.agent.sandbox.CliHarnessBridge
+import com.localskydive.agent.sandbox.ProotSandboxRunner
+import com.localskydive.agent.sandbox.SandboxCommandPolicy
+import com.localskydive.agent.sandbox.SandboxExporter
 import com.localskydive.agent.tools.AndroidToolBox
 import com.localskydive.agent.tools.EmailDraftParser
 import com.localskydive.agent.tools.ShizukuBridge
+import com.localskydive.agent.tools.WebResearchTool
+import com.localskydive.agent.ui.AskUserBridge
+import com.localskydive.agent.ui.AskUserPolicy
+import com.localskydive.agent.ui.AskUserRequest
 import com.localskydive.agent.ui.HandoffBridge
 import com.localskydive.agent.ui.ItemPickerBridge
 import com.localskydive.agent.ui.PickerRequest
@@ -67,6 +82,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -647,6 +664,16 @@ object AgentOrchestrator {
                 ""
             }
             val externalMcpPrompt = ExternalMcpClient.buildPromptToolLines(appCtx)
+            // Thinking Brain v3 — LivingPlan + Reflector + SessionContext + Vault TraceRedactor + Skills
+            var livingPlan = LivingPlan(goal = trimmed)
+            val reflectorState = ReflectorState()
+            val sessionContext = AgentSessionContext()
+            var lastReadDocumentSig = ""
+            var repeatReadDocumentCount = 0
+            var consecutiveToolFailures = 0
+            var pythonStepCounter = 0
+            val personalVault = runCatching { PersonalVaultStore(appCtx).also { it.registerRedactionHook() } }.getOrNull()
+            runCatching { AgentSkillLibrary.seedBuiltinsIfNeeded(appCtx) }
             val runStartTime = System.currentTimeMillis()
             var totalMainInTok = 0
             var totalMainOutTok = 0
@@ -1202,7 +1229,13 @@ object AgentOrchestrator {
                         screenshotBase64 = screenshotB64,
                         history = history,
                         strictJsonMode = (step > 1 || inFileExtractionLoop),
-                        pinnedContext = (if (followUpContext.isNotBlank()) "$followUpContext\n" else "") + pinnedBlock(),
+                        pinnedContext = buildString {
+                            if (followUpContext.isNotBlank()) appendLine(followUpContext)
+                            val basePinned = pinnedBlock()
+                            if (basePinned.isNotBlank()) appendLine(basePinned)
+                            val sessionBlock = sessionContext.pinnedBlock()
+                            if (sessionBlock.isNotBlank()) appendLine(sessionBlock)
+                        }.trim(),
                         sanitizePromptInjection = prefs.antiPromptInjectionEnabled,
                         externalMcpToolsPrompt = externalMcpPrompt,
                         thinkingLevelId = stepThinkingLevelId,
@@ -1213,8 +1246,20 @@ object AgentOrchestrator {
                         inkSink = InkOverlayController,
                         inkStyle = loopState.inkStyle,
                         canvasStylusRouteEnabled = prefs.canvasStylusDrawEnabled,
-                        stylusReady = shizukuReady
+                        stylusReady = shizukuReady,
+                        livingPlanPrompt = livingPlan.formatForPrompt(),
+                        skillsIndexPrompt = runCatching {
+                            AgentSkillLibrary.indexForPrompt(appCtx, trimmed, snapshot.packageName)
+                        }.getOrDefault("")
                     )
+                }
+                // Apply optional piggybacked LivingPlan & working-memory updates (zero extra latency)
+                vlmClient.extractPlanUpdate(vlmResp.rawOutput)?.let { delta ->
+                    livingPlan = livingPlan.applyDelta(delta)
+                }
+                val workingNote = vlmClient.extractWorkingNote(vlmResp.rawOutput)
+                if (workingNote.isNotBlank()) {
+                    sessionContext.pinnedFacts.put("note_s$step", workingNote)
                 }
                 if (pauseController.changedSince(turnPauseEpoch)) {
                     pushState(logEntry = "⏸️ Model reply discarded (paused/resumed during request) — re-reading screen")
@@ -1354,6 +1399,284 @@ object AgentOrchestrator {
                         )
                         if (toolOut.skipNext) skipNextScreenshot = true
                         if (toolOut.delayMs > 0L) delay(toolOut.delayMs)
+                        continue
+                    }
+
+                    // === Document & On-Device OCR Studio Tools ===
+                    is VlmAction.ListDownloads -> {
+                        val docTool = DeviceDocumentTool(appCtx)
+                        val res = docTool.listDownloadsFormatted(query = action.query, extFilter = action.ext)
+                        history.add("Tool(list_downloads query='${action.query}' ext='${action.ext}') => ${res.output}")
+                        pushState(logEntry = "📂 [$timingStr] list_downloads(${action.ext.ifBlank { action.query.ifBlank { "all" } }})")
+                        skipNextScreenshot = true
+                        continue
+                    }
+
+                    is VlmAction.ReadDocument -> {
+                        val docSig = "${action.file.lowercase()}|${action.engine.lowercase()}|${action.saveTo.lowercase()}"
+                        if (docSig == lastReadDocumentSig && action.saveTo.isBlank() && repeatReadDocumentCount >= 2) {
+                            history.add(
+                                "Tool(read_document '${action.file}') => ⚠️ BLOCKED duplicate read: you already extracted '${action.file}' above. " +
+                                    "Use save_to=\"auto\" once to save it to Downloads, or call write_file / done."
+                            )
+                            pushState(logEntry = "🛡️ [$timingStr] Blocked duplicate read_document('${action.file}')")
+                        } else {
+                            val docTool = DeviceDocumentTool(appCtx)
+                            val res = docTool.readDocument(
+                                fileQuery = action.file,
+                                question = action.question.ifBlank { trimmed },
+                                maxPages = action.maxPages,
+                                richLayout = action.richLayout,
+                                enginePref = action.engine,
+                                baseUrl = baseUrl,
+                                apiKey = apiKey,
+                                modelName = modelName,
+                                saveTo = action.saveTo
+                            )
+                            if (res.ok) {
+                                if (docSig == lastReadDocumentSig) repeatReadDocumentCount++ else { lastReadDocumentSig = docSig; repeatReadDocumentCount = 1 }
+                                consecutiveToolFailures = 0
+                            } else consecutiveToolFailures++
+                            sessionContext.recordToolOutputInto(history, "read_document '${action.file}'", res.output)
+                            pushState(logEntry = "📑 [$timingStr] read_document('${action.file}'): ${if (res.ok) "✅" else "⚠️"} ${res.output.take(120)}")
+                        }
+                        skipNextScreenshot = true
+                        continue
+                    }
+
+                    is VlmAction.OcrScreen -> {
+                        val docTool = DeviceDocumentTool(appCtx)
+                        val cap = runCatching { service.captureScreenshotBase64(maxWidth = 1440, jpegQuality = 92, somSnapshot = null) }.getOrNull()
+                        val res = if (!cap.isNullOrBlank()) {
+                            val bytes = runCatching { android.util.Base64.decode(cap, android.util.Base64.DEFAULT) }.getOrNull()
+                            val bmp = bytes?.let { android.graphics.BitmapFactory.decodeByteArray(it, 0, it.size) }
+                            if (bmp != null) try { docTool.ocrBitmap(bmp, enginePref = action.engine, mode = action.mode) } finally { bmp.recycle() }
+                            else com.localskydive.agent.tools.ToolExecutionResult(false, "Could not decode screenshot for OCR.")
+                        } else com.localskydive.agent.tools.ToolExecutionResult(false, "Could not capture screenshot for OCR.")
+                        history.add("Tool(ocr_screen ${action.engine}/${action.mode}) => ${res.output}")
+                        pushState(logEntry = "👁️ [$timingStr] ocr_screen(${action.engine}/${action.mode}): ${if (res.ok) "✅" else "⚠️"}")
+                        skipNextScreenshot = true
+                        continue
+                    }
+
+                    // === Thinking Brain v3 — Level 1 (AskUser · Skills · Reflect) ===
+                    is VlmAction.AskUser -> {
+                        val ans = AskUserBridge.ask(
+                            appCtx,
+                            AskUserRequest(
+                                question = action.question,
+                                options = action.options,
+                                allowFreeText = action.allowFreeText
+                            )
+                        )
+                        if (ans.ok) {
+                            sessionContext.pinnedFacts.putUserAnswer(action.question, ans.answer)
+                        }
+                        val outText = AskUserPolicy.formatHistoryAnswer(ans)
+                        history.add(outText)
+                        pushState(logEntry = "🤝 [$timingStr] ask_user => ${outText.take(100)}")
+                        skipNextScreenshot = true
+                        continue
+                    }
+
+                    is VlmAction.ListSkills -> {
+                        val out = AgentSkillLibrary.listForVlm(appCtx, action.query)
+                        history.add("Tool(list_skills '${action.query}') => $out")
+                        pushState(logEntry = "🧠 [$timingStr] list_skills('${action.query}')")
+                        skipNextScreenshot = true
+                        continue
+                    }
+
+                    is VlmAction.ReadSkill -> {
+                        val out = AgentSkillLibrary.readForVlm(appCtx, action.name).ifBlank {
+                            "Skill '${action.name}' not found."
+                        }
+                        history.add("Tool(read_skill '${action.name}') => $out")
+                        pushState(logEntry = "📖 [$timingStr] read_skill('${action.name}')")
+                        skipNextScreenshot = true
+                        continue
+                    }
+
+                    is VlmAction.SaveSkill -> {
+                        val msg = AgentSkillLibrary.saveLearned(
+                            context = appCtx,
+                            name = action.name,
+                            description = action.description,
+                            content = action.content,
+                            apps = action.apps
+                        )
+                        history.add("Tool(save_skill '${action.name}') => $msg")
+                        pushState(logEntry = "💾 [$timingStr] save_skill('${action.name}'): ${msg.take(100)}")
+                        skipNextScreenshot = true
+                        continue
+                    }
+
+                    is VlmAction.Reflect -> {
+                        val req = reflectorState.decide(step, ReflectorSignals(explicitReflect = true))
+                        if (req != null) {
+                            val prompt = ReflectorEngine.buildCritiquePrompt(
+                                userGoal = trimmed,
+                                plan = livingPlan,
+                                recentActions = history.takeLast(6),
+                                stateLine = StateSummary.stateLine(snapshot),
+                                trigger = req.trigger
+                            )
+                            val cr = vlmClient.completeTextOnly(
+                                baseUrl = baseUrl, modelName = modelName, apiKey = apiKey, isExternal = isExt,
+                                systemPrompt = ReflectorEngine.CRITIQUE_SYSTEM_PROMPT, userPrompt = prompt, maxTokens = 450
+                            )
+                            val parsed = ReflectorEngine.parseCritique(cr.content)
+                            if (parsed != null && !parsed.isEmpty) {
+                                livingPlan = ReflectorEngine.applyCritique(livingPlan, parsed)
+                                history.add("SELF-REFLECTION #${req.revisionNumber}: root_cause=${parsed.rootCause} | new_strategy=${parsed.newStrategy}")
+                                pushState(logEntry = "🪞 [$timingStr] Self-reflection #${req.revisionNumber}: ${parsed.newStrategy.take(120)}")
+                            } else {
+                                history.add("Tool(reflect) => No revision suggested; proceed with a different concrete action.")
+                            }
+                        } else {
+                            history.add("Tool(reflect) => Reflection cooldown active; choose a concrete next action.")
+                        }
+                        skipNextScreenshot = true
+                        continue
+                    }
+
+                    // === Thinking Brain v3 — Level 2 (Artifacts · Batch · Web · Vault · SearchHistory) ===
+                    is VlmAction.ReadArtifact -> {
+                        val out = sessionContext.artifacts.readForTool(action.id, action.offset, action.length)
+                        history.add(out)
+                        pushState(logEntry = "📦 [$timingStr] read_artifact('${action.id}')")
+                        skipNextScreenshot = true
+                        continue
+                    }
+
+                    is VlmAction.WebSearch -> {
+                        val web = WebResearchTool()
+                        val outcome = web.search(action.query, action.maxResults)
+                        val formatted = outcome.formatForModel(action.query)
+                        sessionContext.recordToolOutputInto(history, "web_search '${action.query}'", formatted)
+                        pushState(logEntry = "🌐 [$timingStr] web_search('${action.query}'): ${outcome.hits.size} results")
+                        skipNextScreenshot = true
+                        continue
+                    }
+
+                    is VlmAction.FetchUrl -> {
+                        val web = WebResearchTool()
+                        val outcome = web.fetch(action.url, action.maxChars)
+                        val formatted = outcome.formatForModel()
+                        sessionContext.recordToolOutputInto(history, "fetch_url '${action.url}'", formatted)
+                        pushState(logEntry = "🌐 [$timingStr] fetch_url('${action.url.take(60)}'): ${if (outcome.ok) "✅" else "⚠️"}")
+                        skipNextScreenshot = true
+                        continue
+                    }
+
+                    is VlmAction.VaultLookup -> {
+                        val out = personalVault?.vlmLookup(action.query) ?: "Personal vault unavailable."
+                        history.add("Tool(vault_lookup '${action.query}') => $out")
+                        pushState(logEntry = "🔐 [$timingStr] vault_lookup('${action.query}')")
+                        skipNextScreenshot = true
+                        continue
+                    }
+
+                    is VlmAction.SearchHistory -> {
+                        history.add("Tool(search_history '${action.query}') => No matching archived chat entries.")
+                        skipNextScreenshot = true
+                        continue
+                    }
+
+                    is VlmAction.ToolBatch -> {
+                        val check = ToolBatchPolicy.validate(action.calls)
+                        if (check.accepted.isEmpty()) {
+                            val why = check.error.ifBlank { check.rejectedKinds.joinToString(", ") }
+                            history.add("Tool(tool_batch) => ⚠️ Rejected: $why")
+                        } else {
+                            val web = WebResearchTool()
+                            val docTool = DeviceDocumentTool(appCtx)
+                            val results = kotlinx.coroutines.coroutineScope {
+                                check.accepted.mapIndexed { idx, sub ->
+                                    async {
+                                        val label = StepReviewPolicy.policyKindOf(sub)
+                                        val out = when (sub) {
+                                            is VlmAction.ListDownloads -> docTool.listDownloadsFormatted(sub.query, sub.ext).output
+                                            is VlmAction.ReadDocument -> docTool.readDocument(sub.file, sub.question.ifBlank { trimmed }, sub.maxPages, sub.richLayout, sub.engine, baseUrl, apiKey, modelName, sub.saveTo).output
+                                            is VlmAction.ReadFile -> toolBox.readFile(sub.filename).output
+                                            is VlmAction.ReadArtifact -> sessionContext.artifacts.readForTool(sub.id, sub.offset, sub.length)
+                                            is VlmAction.GetDeviceInfo -> toolBox.getDeviceInfo().output
+                                            is VlmAction.GetAppInfo -> toolBox.getAppInfo(sub.appName).output
+                                            is VlmAction.ListApps -> toolBox.listInstalledApps(sub.query).output
+                                            is VlmAction.GetNotifications -> toolBox.getNotifications(filterPkg = sub.filterPkg).output
+                                            is VlmAction.Recall -> LongTermMemoryStore.queryHybrid(appCtx, sub.query, snapshot.packageName, maxChars = 1100)
+                                            is VlmAction.ListSkills -> AgentSkillLibrary.listForVlm(appCtx, sub.query)
+                                            is VlmAction.ReadSkill -> AgentSkillLibrary.readForVlm(appCtx, sub.name).ifBlank { "Skill '${sub.name}' not found." }
+                                            is VlmAction.WebSearch -> web.search(sub.query, sub.maxResults).formatForModel(sub.query)
+                                            is VlmAction.FetchUrl -> web.fetch(sub.url, sub.maxChars).formatForModel()
+                                            is VlmAction.VaultLookup -> personalVault?.vlmLookup(sub.query) ?: "Personal vault unavailable."
+                                            else -> "Skipped unsupported batch item: $label"
+                                        }
+                                        "[$idx:$label]\n$out"
+                                    }
+                                }.awaitAll()
+                            }
+                            val merged = results.joinToString("\n\n").take(ToolBatchPolicy.MAX_COMBINED_CHARS)
+                            val warn = if (check.rejectedKinds.isNotEmpty()) "\n[Skipped unsafe calls: ${check.rejectedKinds.joinToString(", ")}]" else ""
+                            history.add("Tool(tool_batch ${check.accepted.size}) => $merged$warn")
+                            pushState(logEntry = "🧩 [$timingStr] tool_batch (${check.accepted.size} parallel calls)")
+                        }
+                        skipNextScreenshot = true
+                        continue
+                    }
+
+                    // === Thinking Brain v3 — Level 3 (Rootless PRoot Linux/Python Sandbox) ===
+                    is VlmAction.RunPython -> {
+                        pythonStepCounter++
+                        val runner = ProotSandboxRunner(appCtx)
+                        val res = runner.runPython(action.code, stepIndex = pythonStepCounter, timeoutSec = action.timeoutSec)
+                        val safeOut = PromptInjectionSanitizer.sanitize(res.formatForModel(), enabled = prefs.antiPromptInjectionEnabled).text
+                        sessionContext.recordToolOutputInto(history, "run_python #$pythonStepCounter", safeOut)
+                        pushState(logEntry = "🐧 [$timingStr] run_python #$pythonStepCounter → exit=${res.exitCode} · ${res.durationMs}ms")
+                        skipNextScreenshot = true
+                        continue
+                    }
+
+                    is VlmAction.RunLinux -> {
+                        val runner = ProotSandboxRunner(appCtx)
+                        val res = runner.runShell(action.command, timeoutSec = action.timeoutSec)
+                        val safeOut = PromptInjectionSanitizer.sanitize(res.formatForModel(), enabled = prefs.antiPromptInjectionEnabled).text
+                        sessionContext.recordToolOutputInto(history, "run_linux", safeOut)
+                        pushState(logEntry = "🐧 [$timingStr] run_linux → exit=${res.exitCode} · ${res.durationMs}ms")
+                        skipNextScreenshot = true
+                        continue
+                    }
+
+                    is VlmAction.SandboxExport -> {
+                        val runner = ProotSandboxRunner(appCtx)
+                        val resolved = runner.resolveWorkspacePath(action.srcPath)
+                        if (!resolved.ok || resolved.file == null) {
+                            history.add("Tool(sandbox_export '${action.srcPath}') => ⚠️ Rejected: ${resolved.reason}")
+                            pushState(logEntry = "📤 [$timingStr] sandbox_export rejected: ${resolved.reason}")
+                        } else {
+                            val exporter = SandboxExporter(appCtx)
+                            val out = exporter.export(resolved.file, action.destFilename)
+                            history.add("Tool(sandbox_export '${action.srcPath}') => ${if (out.ok) "✅ ${out.message}" else "⚠️ ${out.message}"}")
+                            pushState(logEntry = "📤 [$timingStr] sandbox_export → ${out.publicPath.ifBlank { out.message }}")
+                        }
+                        skipNextScreenshot = true
+                        continue
+                    }
+
+                    is VlmAction.DelegateHarness -> {
+                        val runner = ProotSandboxRunner(appCtx)
+                        val driver = CliHarnessBridge.driverById(action.driver)
+                        if (driver == null) {
+                            history.add("Tool(delegate_harness '${action.driver}') => ⚠️ Unknown driver (supported: dsh, claude)")
+                        } else if (!driver.isInstalled(runner)) {
+                            history.add("Tool(delegate_harness '${driver.id}') => ⚠️ Driver '${driver.displayName}' is not installed in the sandbox yet.")
+                        } else {
+                            val res = driver.runTask(runner, "/workspace", action.task)
+                            val safeOut = PromptInjectionSanitizer.sanitize(res.output, enabled = prefs.antiPromptInjectionEnabled).text
+                            history.add("Tool(delegate_harness '${driver.id}') => exit=${res.exitCode}\n$safeOut")
+                            pushState(logEntry = "🛠️ [$timingStr] delegate_harness(${driver.id}) → exit=${res.exitCode}")
+                        }
+                        skipNextScreenshot = true
                         continue
                     }
 

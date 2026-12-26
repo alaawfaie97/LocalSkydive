@@ -20,7 +20,9 @@ google-services.json
 *.iml
 .vscode/
 .cxx/
+app/.cxx/
 .externalNativeBuild/
+app/src/main/cpp/third_party/
 
 # OS metadata
 .DS_Store

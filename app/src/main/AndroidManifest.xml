@@ -22,6 +22,10 @@
     <!-- Discover installed apps so "open <app>" works for any installed app -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission" />
+    <!-- Optional direct Downloads reading/export for Document & OCR Studio and Sandbox -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
+        tools:ignore="ScopedStorage" />
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
 
     <queries>
         <intent>
@@ -64,6 +68,44 @@
             android:excludeFromRecents="true"
             android:exported="false"
             android:taskAffinity=""
+            android:theme="@style/Theme.LocalSkydive"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
+            android:name=".ui.AskUserActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:taskAffinity=""
+            android:theme="@style/Theme.LocalSkydive.AskSheet"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
+            android:name=".ui.SkillLibraryActivity"
+            android:exported="false"
+            android:theme="@style/Theme.LocalSkydive"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
+            android:name=".ui.McpHubActivity"
+            android:exported="false"
+            android:theme="@style/Theme.LocalSkydive"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
+            android:name=".ui.PersonalVaultActivity"
+            android:exported="false"
+            android:theme="@style/Theme.LocalSkydive"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
+            android:name=".ocr.OcrStudioActivity"
+            android:exported="false"
+            android:theme="@style/Theme.LocalSkydive"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
+            android:name=".sandbox.SandboxStudioActivity"
+            android:exported="false"
             android:theme="@style/Theme.LocalSkydive"
             android:windowSoftInputMode="adjustResize" />
 

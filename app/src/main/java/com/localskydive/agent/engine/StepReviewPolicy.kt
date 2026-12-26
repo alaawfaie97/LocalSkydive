@@ -156,6 +156,64 @@ object StepReviewPolicy {
         else -> ""
     }
 
+    /** Policy/tool action identifier for every VlmAction subclass. */
+    fun policyKindOf(action: VlmAction): String {
+        val base = kindOf(action)
+        if (base.isNotBlank()) return base
+        return when (action) {
+            is VlmAction.DrawInk -> "draw_ink"
+            is VlmAction.ListApps -> "list_apps"
+            is VlmAction.GetAppInfo -> "get_app_info"
+            is VlmAction.GetDeviceInfo -> "get_device_info"
+            is VlmAction.OpenApp -> "open_app"
+            is VlmAction.OpenUri -> "open_uri"
+            is VlmAction.OpenSettings -> "open_settings"
+            is VlmAction.MediaControl -> "media_control"
+            is VlmAction.Clipboard -> "clipboard"
+            is VlmAction.WriteFile -> "write_file"
+            is VlmAction.ReadFile -> "read_file"
+            is VlmAction.ListDownloads -> "list_downloads"
+            is VlmAction.ReadDocument -> "read_document"
+            is VlmAction.OcrScreen -> "ocr_screen"
+            is VlmAction.PickItems -> "pick_items"
+            is VlmAction.ShizukuShell -> "shizuku_shell"
+            is VlmAction.CollectList -> "collect_list"
+            is VlmAction.FindElement -> "find_element"
+            is VlmAction.ZoomInspect -> "zoom_inspect"
+            is VlmAction.Annotate -> "annotate"
+            is VlmAction.Announce -> "announce"
+            is VlmAction.PointToElement -> "point_to_element"
+            is VlmAction.DraftEmail -> "draft_email"
+            is VlmAction.RequestHandoff -> "request_handoff"
+            is VlmAction.Remember -> "remember"
+            is VlmAction.Recall -> "recall"
+            is VlmAction.SearchHistory -> "search_history"
+            is VlmAction.McpCall -> "mcp_call"
+            is VlmAction.SetAlarm -> "set_alarm"
+            is VlmAction.SetTimer -> "set_timer"
+            is VlmAction.CreateCalendarEvent -> "create_calendar_event"
+            is VlmAction.GetNotifications -> "get_notifications"
+            is VlmAction.AskUser -> "ask_user"
+            is VlmAction.ListSkills -> "list_skills"
+            is VlmAction.ReadSkill -> "read_skill"
+            is VlmAction.SaveSkill -> "save_skill"
+            is VlmAction.Reflect -> "reflect"
+            is VlmAction.ReadArtifact -> "read_artifact"
+            is VlmAction.ToolBatch -> "tool_batch"
+            is VlmAction.WebSearch -> "web_search"
+            is VlmAction.FetchUrl -> "fetch_url"
+            is VlmAction.VaultLookup -> "vault_lookup"
+            is VlmAction.RunPython -> "run_python"
+            is VlmAction.RunLinux -> "run_linux"
+            is VlmAction.SandboxExport -> "sandbox_export"
+            is VlmAction.DelegateHarness -> "delegate_harness"
+            is VlmAction.Answer -> "answer"
+            is VlmAction.Done -> "done"
+            is VlmAction.Error -> "error"
+            else -> ""
+        }
+    }
+
     /** تفصيل الإجراء (النص المكتوب/المفتاح/الاتجاه/الاستعلام/التسمية) للعرض والتصنيف. */
     fun detailOf(action: VlmAction): String = when (action) {
         is VlmAction.Type -> action.text
@@ -165,6 +223,27 @@ object StepReviewPolicy {
         is VlmAction.TapElement -> action.label
         is VlmAction.Tap -> action.label
         is VlmAction.LongPress -> action.label
+        is VlmAction.Clipboard -> action.op
+        is VlmAction.WriteFile -> action.filename
+        is VlmAction.ShizukuShell -> action.command
+        is VlmAction.OpenUri -> action.uri
+        is VlmAction.OpenApp -> action.appName
+        is VlmAction.OpenSettings -> action.section
+        is VlmAction.McpCall -> "${action.server}/${action.tool}"
+        is VlmAction.AskUser -> action.question
+        is VlmAction.ListSkills -> action.query
+        is VlmAction.ReadSkill -> action.name
+        is VlmAction.SaveSkill -> action.name
+        is VlmAction.Reflect -> action.reason
+        is VlmAction.ReadArtifact -> action.id
+        is VlmAction.ToolBatch -> "${action.calls.size} calls"
+        is VlmAction.WebSearch -> action.query
+        is VlmAction.FetchUrl -> action.url
+        is VlmAction.VaultLookup -> action.query
+        is VlmAction.RunPython -> "python (${action.code.length} chars)"
+        is VlmAction.RunLinux -> action.command
+        is VlmAction.SandboxExport -> action.srcPath.ifBlank { action.destFilename }
+        is VlmAction.DelegateHarness -> action.driver
         else -> ""
     }
 
@@ -228,6 +307,20 @@ object StepReviewPolicy {
             "scroll_to_text" -> if (cleanDetail.isNotBlank()) "تمرير حتى ظهور «$cleanDetail»" else "تمرير للبحث عن عنصر"
             "back" -> "الرجوع للخلف (Back)"
             "home" -> "العودة للشاشة الرئيسية"
+            "ask_user" -> if (cleanDetail.isNotBlank()) "سؤال المستخدم: «$cleanDetail»" else "سؤال المستخدم"
+            "list_skills" -> if (cleanDetail.isNotBlank()) "عرض المهارات: «$cleanDetail»" else "عرض المهارات"
+            "read_skill" -> if (cleanDetail.isNotBlank()) "قراءة مهارة: «$cleanDetail»" else "قراءة مهارة"
+            "save_skill" -> if (cleanDetail.isNotBlank()) "حفظ مهارة: «$cleanDetail»" else "حفظ مهارة"
+            "reflect" -> if (cleanDetail.isNotBlank()) "مراجعة ذاتية: «$cleanDetail»" else "مراجعة ذاتية"
+            "read_artifact" -> if (cleanDetail.isNotBlank()) "قراءة مخرجات «$cleanDetail»" else "قراءة مخرجات محفوظة"
+            "tool_batch" -> if (cleanDetail.isNotBlank()) "دفعة أدوات متوازية ($cleanDetail)" else "دفعة أدوات متوازية"
+            "web_search" -> if (cleanDetail.isNotBlank()) "بحث ويب: «$cleanDetail»" else "بحث ويب"
+            "fetch_url" -> if (cleanDetail.isNotBlank()) "جلب صفحة ويب: «$cleanDetail»" else "جلب صفحة ويب"
+            "vault_lookup" -> if (cleanDetail.isNotBlank()) "بحث في الخزنة الشخصية: «$cleanDetail»" else "بحث في الخزنة الشخصية"
+            "run_python" -> if (cleanDetail.isNotBlank()) "تشغيل Python ($cleanDetail)" else "تشغيل Python في الساندبوكس"
+            "run_linux" -> if (cleanDetail.isNotBlank()) "أمر Linux: «$cleanDetail»" else "تشغيل أمر Linux"
+            "sandbox_export" -> if (cleanDetail.isNotBlank()) "تصدير ملف من الساندبوكس: «$cleanDetail»" else "تصدير ملف من الساندبوكس"
+            "delegate_harness" -> if (cleanDetail.isNotBlank()) "تفويض CLI هارنس: «$cleanDetail»" else "تفويض CLI هارنس"
             else -> "خطوة: ${sanitizeText(actionKind, MAX_DETAIL_CHARS)}"
         }
         return if (base.length > MAX_DESCRIPTION_CHARS) base.take(MAX_DESCRIPTION_CHARS - 1).trimEnd() + "…" else base

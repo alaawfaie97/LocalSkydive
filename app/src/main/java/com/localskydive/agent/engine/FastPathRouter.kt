@@ -278,8 +278,8 @@ class FastPathRouter(private val context: Context) {
 
         // 6.5. Smart WhatsApp message to phone number
         // Supports BOTH word orders:
-        // - "افتح واتساب وارسل للرقم 0553377408 مرحبا"
-        // - "افتح واتساب وارسل مرحبا للرقم 0553377408"
+        // - "افتح واتساب وارسل للرقم 0500000000 مرحبا"
+        // - "افتح واتساب وارسل مرحبا للرقم 0500000000"
         val waKeywords = listOf("واتساب", "واتس", "whatsapp")
         val sendKeywords = listOf("ارسل", "أرسل", "ابعت", "ابعث", "بعت", "send", "message")
         if (waKeywords.any { lower.contains(it) } && sendKeywords.any { lower.contains(it) }) {
@@ -337,10 +337,9 @@ class FastPathRouter(private val context: Context) {
             }
         }
 
-        // 7.5. Mid-sentence app mention (e.g. "شوف الرسائل في انستجرام" or "في تطبيق واتساب...")
-        // If user asks to pick/select from an external file/list, do NOT launch the app yet — let the VLM
-        // read the saved file and open pick_items first!
-        val mentionedCanonical = findMentionedCanonicalApp(lower)
+        // 7.5. Mid-sentence app mention — skip when command explicitly targets sandbox/background tools
+        val isBackgroundToolRequest = containsExplicitBackgroundTool(lower)
+        val mentionedCanonical = if (isBackgroundToolRequest) null else findMentionedCanonicalApp(lower)
         if (mentionedCanonical != null && !TaskLedgerStore.requestsFreshSelection(cmd)) {
             val pkgs = knownPackages[mentionedCanonical].orEmpty()
             val alreadyOpen = pkgs.any { it == service.currentPackageName }
@@ -470,13 +469,32 @@ class FastPathRouter(private val context: Context) {
         return null
     }
 
-    private fun findMentionedCanonicalApp(lowerCmd: String): String? {
+    private fun containsExplicitBackgroundTool(lowerCmd: String): Boolean {
+        val markers = listOf(
+            "run_python", "run_linux", "sandbox_export", "delegate_harness",
+            "web_search", "fetch_url", "read_document", "list_downloads",
+            "بايثون", "ساندبوكس", "sandbox"
+        )
+        return markers.any { lowerCmd.contains(it) }
+    }
+
+    internal fun findMentionedCanonicalApp(lowerCmd: String): String? {
         for ((canonical, aliases) in appAliases) {
-            if (aliases.any { alias -> alias.length >= 3 && lowerCmd.contains(alias) }) {
+            if (aliases.any { alias -> alias.length >= 3 && matchesWholeWordAlias(lowerCmd, alias) }) {
                 return canonical
             }
         }
         return null
+    }
+
+    private fun matchesWholeWordAlias(text: String, alias: String): Boolean {
+        val isArabic = alias.any { it in '\u0600'..'\u06FF' }
+        val pattern = if (isArabic) {
+            """(?<![\p{L}\p{N}_])(?:و|ف|ب|ل|ك)?(?:ال)?${Regex.escape(alias)}(?![\p{L}\p{N}_])"""
+        } else {
+            """(?<![\p{L}\p{N}_])${Regex.escape(alias)}(?![\p{L}\p{N}_])"""
+        }
+        return Regex(pattern, RegexOption.IGNORE_CASE).containsMatchIn(text)
     }
 
     fun launchAppByName(query: String): String? {
@@ -530,7 +548,7 @@ class FastPathRouter(private val context: Context) {
             .trim()
         if (afterPhone.isNotBlank()) return afterPhone
 
-        // Message was placed BEFORE the phone number: e.g. "افتح تطبيق واتساب وارسل مرحبا للرقم 0553377408"
+        // Message was placed BEFORE the phone number: e.g. "افتح تطبيق واتساب وارسل مرحبا للرقم 0500000000"
         val beforePhone = cmd.substring(0, phoneRange.first).trim()
         val sendRegex = Regex("""(ارسل|أرسل|ابعت|ابعث|بعت|send|message)\s+(.+)""", RegexOption.IGNORE_CASE)
         val match = sendRegex.find(beforePhone)

@@ -80,6 +80,15 @@
         <item name="android:colorAccent">@color/accent_blue</item>
     </style>
 
+    <!-- Thinking Brain v3 — Interactive ask_user bottom-sheet overlay -->
+    <style name="Theme.LocalSkydive.AskSheet" parent="Theme.LocalSkydive">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:backgroundDimEnabled">true</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowAnimationStyle">@android:style/Animation.Dialog</item>
+    </style>
+
     <!-- عناوين بطاقات الأقسام -->
     <style name="TextAppearance.LocalSkydive.SectionTitle" parent="TextAppearance.MaterialComponents.Subtitle1">
         <item name="android:textSize">15sp</item>

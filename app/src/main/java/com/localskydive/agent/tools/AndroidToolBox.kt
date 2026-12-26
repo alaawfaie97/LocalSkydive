@@ -183,6 +183,17 @@ class AndroidToolBox(private val context: Context) {
         val freeGb = (stat.availableBlocksLong * stat.blockSizeLong) / (1024.0 * 1024.0 * 1024.0)
         val totalGb = (stat.blockCountLong * stat.blockSizeLong) / (1024.0 * 1024.0 * 1024.0)
 
+        val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+        val memInfo = android.app.ActivityManager.MemoryInfo()
+        val hasRam = if (activityManager != null) {
+            activityManager.getMemoryInfo(memInfo)
+            memInfo.totalMem > 0L
+        } else false
+        val totalRamGb = memInfo.totalMem / (1024.0 * 1024.0 * 1024.0)
+        val freeRamGb = memInfo.availMem / (1024.0 * 1024.0 * 1024.0)
+        val usedRamGb = (totalRamGb - freeRamGb).coerceAtLeast(0.0)
+        val usedRamPct = if (totalRamGb > 0.0) ((usedRamGb / totalRamGb) * 100.0).toInt().coerceIn(0, 100) else 0
+
         val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         val mediaVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
         val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
@@ -191,6 +202,15 @@ class AndroidToolBox(private val context: Context) {
         val info = buildString {
             appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL}")
             appendLine("Android: ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
+            if (hasRam) {
+                appendLine(
+                    String.format(
+                        Locale.US,
+                        "RAM: %.1f GB used / %.1f GB total (%.1f GB free, %d%% used, lowMemory=%s)",
+                        usedRamGb, totalRamGb, freeRamGb, usedRamPct, memInfo.lowMemory
+                    )
+                )
+            }
             appendLine("Battery: $batteryPct% (charging=$isCharging)")
             appendLine(String.format(Locale.US, "Storage: %.1f GB free / %.1f GB total", freeGb, totalGb))
             appendLine("Media Volume: $mediaVol / $maxVol")
@@ -206,6 +226,14 @@ class AndroidToolBox(private val context: Context) {
         if (SafetyGuard.isDangerousTarget(clean, safetyEnabled)) {
             return ToolExecutionResult(false, "Blocked by SafetyGuard: payment/sensitive URI.")
         }
+        val savedName = SavedFilePolicy.savedFileNameFromUri(clean)
+        if (savedName != null) return openSavedFile(savedName)
+        if (clean.startsWith("file:", ignoreCase = true)) {
+            return ToolExecutionResult(
+                false,
+                "Failed to open URI '$clean': only files saved in Downloads/LocalSkydive/ can be opened with file://."
+            )
+        }
         return try {
             val parsed = Uri.parse(clean)
             val intent = Intent(Intent.ACTION_VIEW, parsed).apply {
@@ -218,6 +246,44 @@ class AndroidToolBox(private val context: Context) {
         }
     }
 
+    private fun openSavedFile(rawFilename: String): ToolExecutionResult {
+        val safeName = sanitizeFilename(rawFilename)
+        val outDir = outputsDir().apply { if (!exists()) mkdirs() }
+        val file = File(outDir, safeName)
+        if (!file.isFile) {
+            val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            val foundPublic = listOf(
+                File(File(downloads, "LocalSkydive"), safeName),
+                File(downloads, safeName)
+            ).firstOrNull { it.isFile && it.canRead() }
+            if (foundPublic != null) {
+                runCatching {
+                    foundPublic.inputStream().use { inp -> file.outputStream().use { out -> inp.copyTo(out) } }
+                }
+            }
+        }
+        if (!file.isFile) {
+            val available = listSavedFiles().joinToString(", ").ifBlank { "none" }
+            return ToolExecutionResult(false, "Failed to open URI: file '${file.name}' not found. Available files: $available")
+        }
+        return try {
+            val uri = androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, SavedFilePolicy.mimeFor(file.name))
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            try {
+                if (!SavedFilePolicy.isHtml(file.name)) throw android.content.ActivityNotFoundException()
+                context.startActivity(Intent(intent).setPackage("com.android.chrome"))
+            } catch (_: android.content.ActivityNotFoundException) {
+                context.startActivity(intent)
+            }
+            ToolExecutionResult(true, "Opened saved file: ${file.name}", openedExternalScreen = true)
+        } catch (e: Exception) {
+            ToolExecutionResult(false, "Failed to open saved file '${file.name}': ${e.message}")
+        }
+    }
+
     fun openSettings(section: String): ToolExecutionResult {
         val action = when (section.lowercase().trim()) {
             "wifi", "wi-fi" -> Settings.ACTION_WIFI_SETTINGS
@@ -226,6 +292,7 @@ class AndroidToolBox(private val context: Context) {
             "sound", "audio", "volume" -> Settings.ACTION_SOUND_SETTINGS
             "battery", "power" -> Intent.ACTION_POWER_USAGE_SUMMARY
             "storage" -> Settings.ACTION_INTERNAL_STORAGE_SETTINGS
+            "memory", "ram", "device_care" -> Settings.ACTION_INTERNAL_STORAGE_SETTINGS
             "apps", "applications" -> Settings.ACTION_APPLICATION_SETTINGS
             "location", "gps" -> Settings.ACTION_LOCATION_SOURCE_SETTINGS
             "accessibility" -> Settings.ACTION_ACCESSIBILITY_SETTINGS

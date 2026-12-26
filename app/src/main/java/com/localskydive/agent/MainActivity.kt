@@ -35,7 +35,14 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import com.localskydive.agent.accessibility.OnDeviceOcrRegistry
 import com.localskydive.agent.accessibility.SkydiveAccessibilityService
+import com.localskydive.agent.ocr.OcrStudioActivity
+import com.localskydive.agent.ocr.PpOcrV5OnnxBackend
+import com.localskydive.agent.sandbox.SandboxStudioActivity
+import com.localskydive.agent.ui.McpHubActivity
+import com.localskydive.agent.ui.PersonalVaultActivity
+import com.localskydive.agent.ui.SkillLibraryActivity
 import com.localskydive.agent.auth.AuthOutcome
 import com.localskydive.agent.auth.ChatGptOAuthClient
 import com.localskydive.agent.auth.ChatGptResponses
@@ -230,6 +237,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(binding.root)
 
         prefs = AgentPreferences(this)
+        OnDeviceOcrRegistry.registerBackend(PpOcrV5OnnxBackend(applicationContext))
         OAuthCredentialHolder.init(applicationContext)
         TtsSpeaker.init(this)
         LiveCallService.onStateChanged = { runOnUiThread { refreshLiveUi() } }
@@ -246,6 +254,7 @@ class MainActivity : AppCompatActivity() {
 
         setupDeviceRecommendation()
         loadPreferencesIntoUi()
+        installThinkingBrainStudiosCard()
         setupListeners()
         setupVoiceTest()
         observeAgentLogs()
@@ -500,8 +509,9 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.getColor(this, if (deepOn) R.color.accent_green_soft else R.color.text_secondary)
         )
 
+        val ocrReady = OnDeviceOcrRegistry.activeBackend(this) != null
         binding.txtScreenReadingPending.text = buildString {
-            append("• On-device OCR: Not enabled ⏳ (optional future module)")
+            append("• On-device OCR: ${if (ocrReady) "Ready ✅ (PP-OCRv5 ONNX)" else "Optional — download in Document & OCR Studio"}")
             appendLine()
             append("• Secondary Shizuku channel: Optional ⏳ · Shizuku link: ${if (shizukuOn) "Ready ✅" else "Not linked"}")
         }
@@ -2632,6 +2642,79 @@ class MainActivity : AppCompatActivity() {
         paint(binding.btnInkStyleDefault, style == InkStyle.DEFAULT)
         paint(binding.btnInkStyleFine, style == InkStyle.FINE)
         paint(binding.btnInkStyleBold, style == InkStyle.BOLD)
+    }
+
+    /**
+     * v2.2.0 — Thinking Brain v3 & On-Device Studios launcher card added at the top of Settings.
+     * Opens Document & OCR Studio, Skills Library (SKILL.md), Managed MCP Hub,
+     * Personal Context Vault, and Rootless Linux & Python Sandbox (PRoot).
+     */
+    private fun installThinkingBrainStudiosCard() {
+        val container = binding.tabSettingsView
+        if (container.findViewWithTag<View>("card_thinking_brain_studios") != null) return
+        val dp = resources.displayMetrics.density
+        fun Int.dpPx(): Int = (this * dp).toInt()
+
+        val card = LinearLayout(this).apply {
+            tag = "card_thinking_brain_studios"
+            orientation = LinearLayout.VERTICAL
+            setBackgroundResource(R.drawable.bg_card_dark)
+            setPadding(14.dpPx(), 14.dpPx(), 14.dpPx(), 14.dpPx())
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = 12.dpPx()
+            }
+        }
+
+        val title = TextView(this).apply {
+            text = "🧠 Thinking Brain v3 & On-Device Studios"
+            textSize = 15f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_blue_soft))
+        }
+        val subtitle = TextView(this).apply {
+            text = "Manage on-device OCR/Document models, reusable SKILL.md playbooks, managed MCP servers, encrypted personal vault, and the rootless ARM64 Linux/Python PRoot sandbox."
+            textSize = 12f
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
+            setPadding(0, 4.dpPx(), 0, 10.dpPx())
+        }
+        card.addView(title)
+        card.addView(subtitle)
+
+        val entries = listOf(
+            "📄 Document & OCR Studio (PDF · DOCX · Nuqta · PP-OCRv5)" to OcrStudioActivity::class.java,
+            "🧠 Skills Library (SKILL.md & Auto-Learned Playbooks)" to SkillLibraryActivity::class.java,
+            "🔌 Managed MCP Hub (Presets & Custom Servers)" to McpHubActivity::class.java,
+            "🔐 Personal Context Vault (AES-GCM + Trace Redaction)" to PersonalVaultActivity::class.java,
+            "🐧 Linux & Python Sandbox (Rootless ARM64 PRoot)" to SandboxStudioActivity::class.java
+        )
+        entries.forEachIndexed { idx, (label, activityClass) ->
+            val btn = androidx.appcompat.widget.AppCompatButton(this).apply {
+                text = label
+                isAllCaps = false
+                textSize = 13f
+                gravity = android.view.Gravity.START or android.view.Gravity.CENTER_VERTICAL
+                setPadding(12.dpPx(), 10.dpPx(), 12.dpPx(), 10.dpPx())
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
+                backgroundTintList = ColorStateList.valueOf(
+                    ContextCompat.getColor(this@MainActivity, R.color.bg_input)
+                )
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    if (idx > 0) topMargin = 6.dpPx()
+                }
+                setOnClickListener {
+                    startActivity(Intent(this@MainActivity, activityClass))
+                }
+            }
+            card.addView(btn)
+        }
+
+        container.addView(card, 0)
     }
 
     companion object {

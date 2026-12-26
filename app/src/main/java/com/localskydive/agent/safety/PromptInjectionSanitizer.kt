@@ -274,6 +274,13 @@ object PromptInjectionSanitizer {
     }
 
     /**
+     * Thinking Brain v3 — Level 2 (4.3): اسم موحّد لتنقية أي محتوى خارجي (صفحات الويب، نتائج البحث،
+     * ردود MCP) قبل دخوله البرومبت — نفس منطق [sanitizeScreenText] حرفياً (بلا تغيير سلوك).
+     */
+    fun sanitize(raw: String, enabled: Boolean = true): SanitizedText =
+        sanitizeScreenText(raw, enabled)
+
+    /**
      * Inspects and sanitizes a single piece of screen UI text or notification content.
      */
     fun sanitizeScreenText(raw: String, enabled: Boolean = true): SanitizedText {

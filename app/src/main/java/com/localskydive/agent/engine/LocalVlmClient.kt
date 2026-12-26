@@ -716,9 +716,20 @@ class LocalVlmClient {
                     )
                 }
                 val isVercelGateway = baseUrl.contains("vercel.sh", ignoreCase = true)
+                val tokenPassOrder = listOf(
+                    "deepseek/deepseek-v4.1-flash-1214",
+                    "deepseek/deepseek-v4.1-flash",
+                    "deepseek/deepseek-v4.1-flash-1017",
+                    "zai/glm-5.4",
+                    "zai/glm-5.3-flash",
+                    "moonshotai/kimi-k3.1-pro",
+                    "moonshotai/kimi-k3",
+                    "zai/glm-5.3",
+                    "amazon/ergo-1.0"
+                ).withIndex().associate { (idx, id) -> id to idx }
                 val root = JSONObject(raw)
                 val list = mutableListOf<String>()
-                var skippedNonChat = 0
+                var skippedNonPass = 0
                 val dataArr = root.optJSONArray("data") ?: root.optJSONArray("models")
                 if (dataArr != null) {
                     for (i in 0 until dataArr.length()) {
@@ -727,14 +738,14 @@ class LocalVlmClient {
                             .removePrefix("models/")
                             .trim()
                         if (id.isBlank()) continue
-                        val type = item.optString("type", "").trim().lowercase()
-                        if (isVercelGateway && type.isNotEmpty() && type != "language") {
-                            skippedNonChat++
-                            continue
+                        if (isVercelGateway) {
+                            if (id.lowercase() !in tokenPassOrder) {
+                                skippedNonPass++
+                                continue
+                            }
                         }
                         // Hide pure embedding models from the agent picker
-                        if (type == "embedding" || id.contains("embedding", ignoreCase = true) || id.contains("aqa", ignoreCase = true)) {
-                            if (isVercelGateway) skippedNonChat++
+                        if (id.contains("embedding", ignoreCase = true) || id.contains("aqa", ignoreCase = true)) {
                             continue
                         }
                         list.add(id)
@@ -745,14 +756,7 @@ class LocalVlmClient {
                         {
                             val low = it.lowercase()
                             if (isVercelGateway) {
-                                when {
-                                    low == "deepseek/deepseek-v4.1-flash" -> 0
-                                    low == "vercel/auto" || low.startsWith("deepseek/deepseek-v4.1") ||
-                                        low.startsWith("google/gemini-4") || low.startsWith("anthropic/claude-") ||
-                                        low.startsWith("openai/gpt-") -> 1
-                                    low.contains("flash") || low.contains("free") -> 2
-                                    else -> 3
-                                }
+                                tokenPassOrder[low] ?: 99
                             } else {
                                 when {
                                     low.contains("gemini-4") -> 0
@@ -765,7 +769,11 @@ class LocalVlmClient {
                         { it.lowercase() }
                     )
                 )
-                val skippedNote = if (skippedNonChat > 0) " (filtered $skippedNonChat non-chat)" else ""
+                val skippedNote = if (isVercelGateway && skippedNonPass > 0) {
+                    " (Vercel Token Pass only · filtered $skippedNonPass non-Pass)"
+                } else {
+                    ""
+                }
                 ModelsFetchResult(
                     true,
                     sorted,

@@ -154,17 +154,7 @@ class AgentPreferences(context: Context) {
             saveKeyForUrl(externalBaseUrl, clean)
         }
 
-    fun providerBucket(baseUrl: String): String {
-        val u = baseUrl.lowercase()
-        return when {
-            u.contains("generativelanguage.googleapis.com") -> "gemini"
-            u.contains("opencode.ai") -> "opencode"
-            u.contains("deepseek.com") -> "deepseek"
-            u.contains("openrouter.ai") -> "openrouter"
-            u.contains("openai.com") -> "openai"
-            else -> "custom"
-        }
-    }
+    fun providerBucket(baseUrl: String): String = providerBucketFor(baseUrl)
 
     fun getKeyForUrl(baseUrl: String): String {
         val bucket = providerBucket(baseUrl)
@@ -505,7 +495,22 @@ class AgentPreferences(context: Context) {
         const val DEFAULT_VLM_MODEL = "sico-gui-4b"
         const val DEFAULT_GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
         const val DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
+        const val DEFAULT_VERCEL_URL = "https://ai-gateway.vercel.sh/v1"
+        const val DEFAULT_VERCEL_MODEL = "deepseek/deepseek-v4.1-flash"
         const val DEFAULT_SPEECH_LANG = "en-US"
+
+        fun providerBucketFor(baseUrl: String): String {
+            val u = baseUrl.lowercase()
+            return when {
+                u.contains("generativelanguage.googleapis.com") -> "gemini"
+                u.contains("opencode.ai") -> "opencode"
+                u.contains("vercel.sh") || u.contains("vercel.com") -> "vercel"
+                u.contains("deepseek.com") -> "deepseek"
+                u.contains("openrouter.ai") -> "openrouter"
+                u.contains("openai.com") -> "openai"
+                else -> "custom"
+            }
+        }
 
         const val VOICE_GEMINI = "gemini"
         const val VOICE_ANDROID_ONLINE = "android_online"

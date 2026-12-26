@@ -23,6 +23,7 @@ import android.text.Editable
 import android.text.TextWatcher
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.ArrayAdapter
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -61,6 +62,7 @@ import com.localskydive.agent.live.LiveCallService
 import com.localskydive.agent.live.RealtimeCloseReason
 import com.localskydive.agent.live.RealtimeLiveController
 import com.localskydive.agent.live.isValidLiveToken
+import com.localskydive.agent.localtools.ShareIntentCommand
 import com.localskydive.agent.mcp.ExternalMcpClient
 import com.localskydive.agent.mcp.ExternalMcpServer
 import com.localskydive.agent.mcp.LocalMcpServer
@@ -254,6 +256,7 @@ class MainActivity : AppCompatActivity() {
         // Open directly on Clean Answers screen if Accessibility is already active, else Settings
         val initialTab = if (SkydiveAccessibilityService.isRunning()) 0 else 2
         switchMainTab(initialTab)
+        consumeShareIntent(intent)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
@@ -261,6 +264,60 @@ class MainActivity : AppCompatActivity() {
         ) {
             notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        consumeShareIntent(intent)
+    }
+
+    /**
+     * Share to LocalSkydive (`ACTION_SEND` · `text/plain`): normalizes and truncates shared text
+     * to 8000 chars and prefills the command input without auto-executing.
+     */
+    private fun consumeShareIntent(incoming: Intent?) {
+        val request = incoming ?: return
+        if (!ShareIntentCommand.isValidShareRequest(request.action, request.type)) return
+        setIntent(Intent())
+        val shared = ShareIntentCommand.build(
+            text = readSharedExtra(request, Intent.EXTRA_TEXT),
+            subject = readSharedExtra(request, Intent.EXTRA_SUBJECT)
+        ) ?: return
+        if (AgentOrchestrator.state.value.isRunning) {
+            Toast.makeText(
+                this,
+                "Agent is currently running — share again once the task finishes",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        switchMainTab(0)
+        binding.edtTestCommand.setText(shared.text)
+        binding.edtTestCommand.setSelection(shared.text.length)
+        binding.edtTestCommand.requestFocus()
+        try {
+            getSystemService(InputMethodManager::class.java)
+                ?.showSoftInput(binding.edtTestCommand, InputMethodManager.SHOW_IMPLICIT)
+        } catch (_: Throwable) {
+        }
+        if (shared.truncated) {
+            Toast.makeText(
+                this,
+                "Text truncated — maximum ${ShareIntentCommand.MAX_COMMAND_LENGTH} characters",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+        AgentOrchestrator.logEvent(
+            "📥 [Share] Ready in command input (${shared.text.length} chars" +
+                (if (shared.linkOnly) " · link only" else "") +
+                (if (shared.truncated) " · truncated" else "") + ")"
+        )
+    }
+
+    private fun readSharedExtra(request: Intent, key: String): String? = try {
+        request.getCharSequenceExtra(key)?.toString()
+    } catch (_: RuntimeException) {
+        null
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -1129,6 +1186,17 @@ class MainActivity : AppCompatActivity() {
             prefs.externalSendVision = true
             applyModeUi(true)
             Toast.makeText(this, "Selected OpenCode Go (saved key restored automatically)", Toast.LENGTH_SHORT).show()
+            fetchAndShowModelsDialog()
+        }
+
+        binding.btnPresetVercelPass.setOnClickListener {
+            persistCurrentExternalKeyBeforeSwitch()
+            prefs.useExternalApi = true
+            prefs.externalBaseUrl = AgentPreferences.DEFAULT_VERCEL_URL
+            prefs.externalModelName = AgentPreferences.DEFAULT_VERCEL_MODEL
+            prefs.externalSendVision = true
+            applyModeUi(true)
+            Toast.makeText(this, "Selected Vercel Token Pass (saved key restored automatically)", Toast.LENGTH_SHORT).show()
             fetchAndShowModelsDialog()
         }
 

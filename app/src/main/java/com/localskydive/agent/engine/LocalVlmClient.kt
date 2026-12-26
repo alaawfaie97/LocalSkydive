@@ -712,11 +712,13 @@ class LocalVlmClient {
                     return@withContext ModelsFetchResult(
                         false,
                         emptyList(),
-                        "فشل جلب الموديلات (HTTP ${resp.code} · ${ms}ms): ${raw.take(180)}"
+                        "Failed to fetch models (HTTP ${resp.code} · ${ms}ms): ${raw.take(180)}"
                     )
                 }
+                val isVercelGateway = baseUrl.contains("vercel.sh", ignoreCase = true)
                 val root = JSONObject(raw)
                 val list = mutableListOf<String>()
+                var skippedNonChat = 0
                 val dataArr = root.optJSONArray("data") ?: root.optJSONArray("models")
                 if (dataArr != null) {
                     for (i in 0 until dataArr.length()) {
@@ -725,8 +727,14 @@ class LocalVlmClient {
                             .removePrefix("models/")
                             .trim()
                         if (id.isBlank()) continue
+                        val type = item.optString("type", "").trim().lowercase()
+                        if (isVercelGateway && type.isNotEmpty() && type != "language") {
+                            skippedNonChat++
+                            continue
+                        }
                         // Hide pure embedding models from the agent picker
-                        if (id.contains("embedding", ignoreCase = true) || id.contains("aqa", ignoreCase = true)) {
+                        if (type == "embedding" || id.contains("embedding", ignoreCase = true) || id.contains("aqa", ignoreCase = true)) {
+                            if (isVercelGateway) skippedNonChat++
                             continue
                         }
                         list.add(id)
@@ -735,20 +743,33 @@ class LocalVlmClient {
                 val sorted = list.distinct().sortedWith(
                     compareBy<String>(
                         {
-                            when {
-                                it.contains("gemini-4", true) -> 0
-                                it.contains("gemini-3", true) -> 1
-                                it.contains("flash", true) || it.contains("free", true) -> 2
-                                else -> 3
+                            val low = it.lowercase()
+                            if (isVercelGateway) {
+                                when {
+                                    low == "deepseek/deepseek-v4.1-flash" -> 0
+                                    low == "vercel/auto" || low.startsWith("deepseek/deepseek-v4.1") ||
+                                        low.startsWith("google/gemini-4") || low.startsWith("anthropic/claude-") ||
+                                        low.startsWith("openai/gpt-") -> 1
+                                    low.contains("flash") || low.contains("free") -> 2
+                                    else -> 3
+                                }
+                            } else {
+                                when {
+                                    low.contains("gemini-4") -> 0
+                                    low.contains("gemini-3") -> 1
+                                    low.contains("flash") || low.contains("free") -> 2
+                                    else -> 3
+                                }
                             }
                         },
                         { it.lowercase() }
                     )
                 )
+                val skippedNote = if (skippedNonChat > 0) " (filtered $skippedNonChat non-chat)" else ""
                 ModelsFetchResult(
                     true,
                     sorted,
-                    "تم جلب ${sorted.size} موديل متوفر (${ms}ms) ✅"
+                    "Fetched ${sorted.size} models$skippedNote (${ms}ms) ✅"
                 )
             }
         } catch (e: Exception) {

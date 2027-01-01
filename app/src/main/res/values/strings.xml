@@ -152,4 +152,5 @@
     <string name="vault_short_desc">Encrypted profile facts &amp; document shortcuts</string>
     <string name="sandbox_studio_short_title">Linux &amp; Python Lab</string>
     <string name="sandbox_studio_short_desc">Rootless ARM64 PRoot + Python 3.12 sandbox</string>
+    <string name="widget_title">🧩 Describe-a-Widget</string>
 </resources>

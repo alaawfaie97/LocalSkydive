@@ -95,6 +95,14 @@
   - **Realtime WebSocket (`RealtimeWsClient`):** Streams partial transcripts, UI tree text, and change-only thumbnails to `gpt-realtime` *(off by default)*.
   - **WebRTC Live Calls (`WebRtcLiveSession` + `LiveCallService`):** Explicit per-call `MediaProjection` + microphone consent, bidirectional audio/video with `gpt-live-1.2` (`io.github.webrtc-sdk:android:150.7871.10`), barge-in interruption, and auto-stop after 10 minutes, screen lock, or permission/model change *(off by default)*.
 
+### 10. Describe-a-Widget (Live Home Screen Widgets)
+- **Describe it in your own words** (Settings → `🧩 Describe-a-Widget`): the model draws the layout and picks live data, e.g. a weather card with a chart, a water counter with a `+` button, or a countdown to an event in your calendar.
+- **Live data:** free public HTTPS JSON APIs, the phone's calendar (read only, permission asked the first time a widget needs it), battery, notification count, dates, and live countdowns. Every source is tested before saving, and values the model hard-codes without a source are rejected.
+- **Interaction:** counters, toggles, pages, refresh, and open-link/open-app buttons. A command button only opens LocalSkydive with the command typed in; nothing runs until you tap Run.
+- **Several designs at once:** each home screen widget can show a different design, and resizing switches between a wide and a compact layout. Long-press a widget → Settings to change its design.
+- **Data only, no code:** the model returns a validated JSON design (`widget/AgentWidgetSpec.kt`) that the app renders natively. Requests to local networks and IP addresses are blocked.
+- **Privacy:** your description, and data fetched from public APIs while designing, go to the AI model you selected. Calendar events are read and shown on the phone only.
+
 ---
 
 ## 🏗️ Project Structure
@@ -127,7 +135,7 @@ app/src/main/
 │   ├── ui/                          # AskUserActivity, SkillLibraryActivity, McpHubActivity, PersonalVaultActivity, Pickers
 │   ├── virtualdisplay/              # Background Virtual Display controller (via Shizuku)
 │   ├── voice/                       # Gemini Audio (Auto-VAD), TTS, ContinuousVoiceCoordinator
-│   └── widget/                      # Home Screen Widget
+│   └── widget/                      # Home Screen Widget & Describe-a-Widget (schema, canvas layout, live data)
 ├── java/org/webrtc/                 # Custom WebRTC video encoder helpers for Live Sessions
 ├── jniLibs/arm64-v8a/               # Prebuilt llama.cpp + Qualcomm Hexagon NPU / OpenCL libraries
 └── res/                             # Adaptive launcher icon, dark Material UI layouts, strings, assistant xml

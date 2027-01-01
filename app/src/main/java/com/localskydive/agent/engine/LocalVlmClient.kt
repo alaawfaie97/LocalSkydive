@@ -15,7 +15,11 @@ import com.localskydive.agent.sandbox.SandboxCommandPolicy
 import com.localskydive.agent.ui.AskUserPolicy
 import com.localskydive.agent.accessibility.StateSummary
 import com.localskydive.agent.memory.SkillMemoryStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -60,7 +64,11 @@ data class TextCompletionResult(
     val content: String = "",
     val error: String = "",
     val elapsedMs: Long = 0L,
-    val thinkingNotice: String = ""
+    val thinkingNotice: String = "",
+    /** The connection dropped before a complete reply arrived; the same request is worth repeating. */
+    val connectionLost: Boolean = false,
+    /** The reply stopped at the output limit, so its content was discarded. */
+    val truncated: Boolean = false
 )
 
 sealed class VlmAction {
@@ -447,6 +455,13 @@ class LocalVlmClient {
     // Freedive Phase 6 — ChatGPT Responses (OAuth) transport and Gemini Nano (ML Kit) client
     private val chatGptTransport by lazy { ChatGptResponsesTransport() }
     private val nanoClient by lazy { GeminiNanoClient() }
+
+    // Long text replies (widget design): a thinking model may stay silent for minutes before its first token.
+    private val longClient by lazy { client.newBuilder().readTimeout(5, TimeUnit.MINUTES).build() }
+    private val longChatGptTransport by lazy {
+        ChatGptResponsesTransport(ChatGptResponsesTransport.defaultClient().newBuilder().readTimeout(5, TimeUnit.MINUTES).build())
+    }
+    private val textBudget = OutputBudgetSession()
 
     private fun buildChatEndpoint(baseUrl: String): String {
         val clean = baseUrl.trim().trimEnd('/')
@@ -1749,7 +1764,11 @@ Never output coordinates or element indexes. Never claim an action was done. Nev
         systemPrompt: String,
         userPrompt: String,
         thinkingLevelId: String = ThinkingPolicy.Level.OFF.id,
-        maxTokens: Int = 0
+        maxTokens: Int = 0,
+        /** Long replies: streamed from external providers, because gateways cut silent connections after ~90 seconds. */
+        longTimeout: Boolean = false,
+        temperature: Double = 0.1,
+        onStreamProgress: ((ChatStreamReader.Phase, Int) -> Unit)? = null
     ): TextCompletionResult = withContext(Dispatchers.IO) {
         val started = System.currentTimeMillis()
         val limit = if (maxTokens > 0) maxTokens
@@ -1766,7 +1785,7 @@ Never output coordinates or element indexes. Never claim an action was done. Nev
                 stream = true,
                 maxOutputTokens = null
             )
-            val reply = chatGptTransport.execute(
+            val reply = (if (longTimeout) longChatGptTransport else chatGptTransport).execute(
                 ChatGptResponses.RESPONSES_URL,
                 bearer,
                 body,
@@ -1786,12 +1805,17 @@ Never output coordinates or element indexes. Never claim an action was done. Nev
             put(JSONObject().put("role", "system").put("content", systemPrompt))
             put(JSONObject().put("role", "user").put("content", userPrompt))
         }
+        if (isExternal && longTimeout) {
+            return@withContext completeLongText(
+                endpoint, baseUrl, modelName, apiKey, thinkingSpec, messages, limit, temperature, onStreamProgress
+            )
+        }
         try {
             val payload = JSONObject().apply {
                 put("model", modelName)
                 put("messages", messages)
                 if (limit > 0) put("max_tokens", limit)
-                if (!isGemini) put("temperature", 0.1)
+                if (!isGemini) put("temperature", temperature)
                 if (!isExternal) {
                     put("cache_prompt", true)
                     put("slot_id", 0)
@@ -1815,6 +1839,123 @@ Never output coordinates or element indexes. Never claim an action was done. Nev
             }
         } catch (e: Exception) {
             TextCompletionResult(error = e.message?.take(160) ?: e.javaClass.simpleName, elapsedMs = System.currentTimeMillis() - started)
+        }
+    }
+
+    /**
+     * One long text reply over SSE. When the provider answers HTTP 400 the offending field is dropped or lowered
+     * (temperature, max_tokens, reasoning effort, stream) and the request is repeated.
+     */
+    private suspend fun completeLongText(
+        endpoint: String,
+        baseUrl: String,
+        modelName: String,
+        apiKey: String,
+        spec: ThinkingPolicy.ThinkingSpec,
+        messages: JSONArray,
+        limit: Int,
+        temperature: Double,
+        onProgress: ((ChatStreamReader.Phase, Int) -> Unit)?
+    ): TextCompletionResult {
+        val started = System.currentTimeMillis()
+        val context = currentCoroutineContext()
+        fun elapsed() = System.currentTimeMillis() - started
+        fun lost(detail: String) =
+            TextCompletionResult(error = "Connection lost (${elapsed()}ms): ${detail.take(140)}", elapsedMs = elapsed(), connectionLost = true)
+
+        val key = OutputBudgetPolicy.modelKey(baseUrl, modelName)
+        val efforts = ArrayDeque<String?>()
+        efforts.add(spec.effort)
+        efforts.addAll(ThinkingPolicy.retryEfforts(spec.provider, spec.effort))
+        var tokens = OutputBudgetPolicy.resolveLimit(limit, textBudget.rejectedLimitsFor(key))
+        var stream = !textBudget.isStreamRejected(key)
+        var sendTemperature = spec.provider != ThinkingPolicy.Provider.GEMINI
+        while (true) {
+            context.ensureActive()
+            val effort = efforts.first()
+            val payload = JSONObject().put("model", modelName).put("messages", messages)
+            if (tokens > 0) payload.put("max_tokens", tokens)
+            if (sendTemperature) payload.put("temperature", temperature)
+            putThinkingFields(payload, spec, effort, effort != null)
+            if (stream) payload.put("stream", true)
+            val call = longClient.newCall(
+                Request.Builder().url(endpoint).applyAuth(apiKey.trim(), baseUrl)
+                    .header("Accept", if (stream) "text/event-stream, application/json" else "application/json")
+                    .post(payload.toString().toRequestBody(jsonMediaType)).build()
+            )
+            var rejected: String? = null
+            try {
+                call.execute().use { resp ->
+                    if (resp.code == 400) {
+                        rejected = resp.body?.string().orEmpty()
+                        return@use
+                    }
+                    if (!resp.isSuccessful) {
+                        return TextCompletionResult(
+                            error = "HTTP ${resp.code}: ${resp.body?.string().orEmpty().take(160)}", elapsedMs = elapsed()
+                        )
+                    }
+                    val body = resp.body ?: return lost("empty response")
+                    val text: String
+                    val finish: String
+                    val used: Int
+                    if (resp.header("Content-Type").orEmpty().contains("event-stream", ignoreCase = true)) {
+                        var lastReport = 0L
+                        val out = ChatStreamReader(object : ChatStreamReader.Listener {
+                            override fun onDelta(phase: ChatStreamReader.Phase, reasoningChars: Int, contentChars: Int) {
+                                if (!context.isActive) call.cancel()
+                                val now = System.currentTimeMillis()
+                                if (onProgress != null && now - lastReport >= 500L) {
+                                    lastReport = now
+                                    onProgress(phase, ChatStreamReader.estimateTokens(reasoningChars, contentChars))
+                                }
+                            }
+                        }).read(body.source())
+                        context.ensureActive()
+                        if (!out.complete) return lost(if (out.timedOut) "timed out" else "the stream ended early")
+                        text = out.content
+                        finish = out.finishReason
+                        used = out.completionTokens
+                    } else {
+                        val root = JSONObject(body.string())
+                        val choice = root.optJSONArray("choices")?.optJSONObject(0) ?: JSONObject()
+                        text = choice.optJSONObject("message")?.let { ChatStreamReader.optText(it, "content") }.orEmpty()
+                        finish = ChatStreamReader.optText(choice, "finish_reason")
+                        used = root.optJSONObject("usage")?.optInt("completion_tokens", 0) ?: 0
+                    }
+                    return when {
+                        OutputBudgetPolicy.isTruncated(finish, used, tokens) -> TextCompletionResult(
+                            error = "The reply was cut off at the output limit", elapsedMs = elapsed(), truncated = true
+                        )
+                        text.isBlank() -> TextCompletionResult(error = "The model returned no final text", elapsedMs = elapsed())
+                        else -> TextCompletionResult(content = text.trim(), elapsedMs = elapsed())
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: org.json.JSONException) {
+                return TextCompletionResult(error = "The provider sent an invalid response", elapsedMs = elapsed())
+            } catch (e: Exception) {
+                context.ensureActive()
+                return lost("${e.javaClass.simpleName}: ${e.message}")
+            }
+
+            val reason = rejected.orEmpty()
+            val cause = OutputBudgetPolicy.classifyBadRequest(reason)
+            when {
+                sendTemperature && reason.contains("temperature", ignoreCase = true) -> sendTemperature = false
+                tokens > 0 && cause == OutputBudgetPolicy.BadRequestCause.MAX_TOKENS -> {
+                    textBudget.rejectLimit(key, tokens)
+                    tokens = if (OutputBudgetPolicy.isMaxTokensUnsupported(reason)) 0 else OutputBudgetPolicy.nextLowerLimit(tokens) ?: 0
+                }
+                stream && cause == OutputBudgetPolicy.BadRequestCause.STREAM -> {
+                    textBudget.markStreamRejected(key)
+                    stream = false
+                }
+                efforts.size > 1 -> efforts.removeFirst()
+                stream -> stream = false
+                else -> return TextCompletionResult(error = "HTTP 400: ${reason.take(160)}", elapsedMs = elapsed())
+            }
         }
     }
 

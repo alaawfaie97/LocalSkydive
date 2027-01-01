@@ -16,6 +16,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- Describe-a-Widget: shows the user's own events (read only, requested the first time a widget needs it) -->
+    <uses-permission android:name="android.permission.READ_CALENDAR" />
     <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
@@ -251,6 +253,37 @@
                 android:name="android.appwidget.provider"
                 android:resource="@xml/skydive_widget_info" />
         </receiver>
+
+        <!-- Describe-a-Widget: designer, design picker (opened by the launcher), provider and button receiver -->
+        <activity
+            android:name=".ui.WidgetDesignerActivity"
+            android:exported="false"
+            android:label="@string/widget_title"
+            android:theme="@style/Theme.LocalSkydive"
+            android:windowSoftInputMode="adjustResize" />
+        <activity
+            android:name=".ui.WidgetPickActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:theme="@style/Theme.LocalSkydive.AskSheet">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" />
+            </intent-filter>
+        </activity>
+        <receiver
+            android:name=".widget.AgentWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_title">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/agent_widget_info" />
+        </receiver>
+        <receiver
+            android:name=".widget.AgentWidgetButtonReceiver"
+            android:exported="false" />
 
         <!-- Share RunTrace ZIP exports via FileProvider from cacheDir/exports -->
         <provider

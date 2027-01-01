@@ -43,6 +43,7 @@ import com.localskydive.agent.sandbox.SandboxStudioActivity
 import com.localskydive.agent.ui.McpHubActivity
 import com.localskydive.agent.ui.PersonalVaultActivity
 import com.localskydive.agent.ui.SkillLibraryActivity
+import com.localskydive.agent.ui.WidgetDesignerActivity
 import com.localskydive.agent.auth.AuthOutcome
 import com.localskydive.agent.auth.ChatGptOAuthClient
 import com.localskydive.agent.auth.ChatGptResponses
@@ -2675,7 +2676,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_blue_soft))
         }
         val subtitle = TextView(this).apply {
-            text = "Manage on-device OCR/Document models, reusable SKILL.md playbooks, managed MCP servers, encrypted personal vault, and the rootless ARM64 Linux/Python PRoot sandbox."
+            text = "Design live home screen widgets, and manage on-device OCR/Document models, reusable SKILL.md playbooks, managed MCP servers, encrypted personal vault, and the rootless ARM64 Linux/Python PRoot sandbox."
             textSize = 12f
             setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
             setPadding(0, 4.dpPx(), 0, 10.dpPx())
@@ -2684,6 +2685,7 @@ class MainActivity : AppCompatActivity() {
         card.addView(subtitle)
 
         val entries = listOf(
+            "🧩 Describe-a-Widget (Live Home Screen Widgets)" to WidgetDesignerActivity::class.java,
             "📄 Document & OCR Studio (PDF · DOCX · Nuqta · PP-OCRv5)" to OcrStudioActivity::class.java,
             "🧠 Skills Library (SKILL.md & Auto-Learned Playbooks)" to SkillLibraryActivity::class.java,
             "🔌 Managed MCP Hub (Presets & Custom Servers)" to McpHubActivity::class.java,

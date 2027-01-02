@@ -10,7 +10,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * v2.1.6 — اختبارات وحدة للرسم على كانفس Notes/PENUP بإيماءات **stylus** عبر Shizuku (بطاقة t_13c5fda6):
+ * v2.1.6 — اختبارات وحدة للرسم على كانفس Notes/PENUP بإيماءات **stylus** عبر Shizuku:
  *  - تحويل النقاط إلى أوامر `input stylus motionevent DOWN/MOVE/UP` (شل واحد لكل ضربة/قطعة)
  *    و`input stylus swipe` للخط المستقيم القصير فقط (ممنوع `input swipe` العادي بلا stylus).
  *  - التقطيع: كل قطعة ≥2 نقطة و≤96 نقطة (نقطة الحد مشتركة) + سقف النقاط الكلي (MAX_DENSE_POINTS).

@@ -7,7 +7,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * بطاقة t_53d0333c (جولة 08:25): zoom_inspect رجّع «منطقة غير صالحة» حين يرسل النموذج
+ * zoom_inspect رجّع «منطقة غير صالحة» حين يرسل النموذج
  * المنطقة بصيغة لم تكن مدعومة (region:[x1,y1,x2,y2] …) فتُحرق إعادة محاولة كاملة.
  * كل الاختبارات تمرّ عبر نفس مسار parsing المستخدم: LocalVlmClient.parseActionJson.
  */

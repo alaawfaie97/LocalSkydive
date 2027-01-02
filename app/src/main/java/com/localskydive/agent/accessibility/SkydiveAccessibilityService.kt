@@ -110,7 +110,7 @@ class SkydiveAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * t_684b3f7d: منفّذ خلفي لاستدعاء takeScreenshot من كود غير معلّق (حلقة الرجوع التلقائي) — لا نستخدم
+     * منفّذ خلفي لاستدعاء takeScreenshot من كود غير معلّق (حلقة الرجوع التلقائي) — لا نستخدم
      * mainExecutor هنا حتى لا يحدث deadlock حين يكون الخيط الرئيسي منتظراً بـCountDownLatch.
      */
     private val frameThumbExecutor: java.util.concurrent.ExecutorService by lazy {
@@ -1582,7 +1582,7 @@ class SkydiveAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * t_684b3f7d: إطار مصغّر رخيص (48×48 افتراضياً) للتحقق من «هل تغيّرت الشاشة بعد Back؟» من كود
+     * إطار مصغّر رخيص (48×48 افتراضياً) للتحقق من «هل تغيّرت الشاشة بعد Back؟» من كود
      * non-blocking fallback loop on the main thread). Accessibility trees may occasionally stay unchanged
      * تبقى مطابقة حرفياً بعد Back بينما الشاشة المرئية تغيّرت — الفريم هو الدليل.
      *
@@ -1707,7 +1707,7 @@ class SkydiveAccessibilityService : AccessibilityService() {
     ): String? = captureScreenshotWithEpoch(maxWidth, jpegQuality, somSnapshot = null)?.base64
 
     /**
-     * t_c367c780 — لقطة أثر كاملة الدقة فقط (بلا تحجيم/SoM) تُمرَّر لـ[onBitmap] (تأخذ نسختها وتحرّرها)،
+     * لقطة أثر كاملة الدقة فقط (بلا تحجيم/SoM) تُمرَّر لـ[onBitmap] (تأخذ نسختها وتحرّرها)،
      * تُستخدم لخطوات لم تلتقط فيها الحلقة صورة للموديل (skipNextScreenshot / Vision OFF / zoom crop).
      */
     suspend fun captureTraceNativeFrame(onBitmap: (Bitmap) -> Unit): Boolean {
@@ -1733,7 +1733,7 @@ class SkydiveAccessibilityService : AccessibilityService() {
         frame: FrameRequest = FrameRequest()
     ): CapturedScreenshot? {
         val swBitmap = captureSoftwareBitmap(frame) ?: return null
-        // t_c367c780: تمرير اللقطة الكاملة (native) لطالب الأثر (يأخذ نسخة قابلة للتعديل ويكتبها بالخلفية).
+        // تمرير اللقطة الكاملة (native) لطالب الأثر (يأخذ نسخة قابلة للتعديل ويكتبها بالخلفية).
         if (nativeFrameSink != null) {
             try {
                 nativeFrameSink(swBitmap)

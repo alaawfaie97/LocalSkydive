@@ -22,7 +22,7 @@ import com.localskydive.agent.R
 import java.io.File
 
 /**
- * بطاقة t_c367c780 — خدمة أمامية لنوع `mediaProjection` تسجّل شاشة الجهاز إلى MP4 أثناء التشغيلة.
+ * خدمة أمامية لنوع `mediaProjection` تسجّل شاشة الجهاز إلى MP4 أثناء التشغيلة.
  *
  * تُشغَّل فقط بعد موافقة MediaProjection الصريحة من Activity ([RunVideoRecorder.arm])، وتبقى
  * مسلّحة (إشعار دائم «جاهز») حتى [ACTION_DISARM] أو إيقاف النظام للمشروع (فيُشترط طلب موافقة جديدة).
@@ -248,7 +248,7 @@ class RunVideoService : Service() {
     }
 
     /**
-     * t_39b27dbf: MediaProjection على أندرويد 14+ — توكن الموافقة يُستخدم مرة واحدة فقط لـ
+     * MediaProjection على أندرويد 14+ — توكن الموافقة يُستخدم مرة واحدة فقط لـ
      * `createVirtualDisplay`؛ إعادة الاستخدام على تشغيلة ثانية ترمي IllegalStateException.
      * عند ذلك نُحرر التوكن ونُلغي التسليح (armed=false) ونوقف الخدمة كي تعرض الواجهة «مطفأ»
      * وتطلب موافقة جديدة تلقائياً في التشغيلة القادمة (الطلب يحتاج Activity — من الخدمة لا يمكن).
@@ -321,7 +321,7 @@ class RunVideoService : Service() {
                 if (outFile.exists()) outFile.delete()
             } catch (_: Throwable) {
             }
-            // t_39b27dbf: IllegalStateException من createVirtualDisplay = التوكن استُهلك (أندرويد 14+):
+            // IllegalStateException من createVirtualDisplay = التوكن استُهلك (أندرويد 14+):
             // أعد التسليح لكل تشغيلة (إلغاء التوكن + armed=false) بدل تركه «armed» على توكن ميت.
             if (t is IllegalStateException) {
                 disarmAndStop()
@@ -335,7 +335,7 @@ class RunVideoService : Service() {
     private fun stopRecording() {
         stopRecordingInternal()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            // t_39b27dbf: أندرويد 14+ — توكن MediaProjection لا يصلح لـcreateVirtualDisplay ثانٍ؛ نُنهي التوكن
+            // أندرويد 14+ — توكن MediaProjection لا يصلح لـcreateVirtualDisplay ثانٍ؛ نُنهي التوكن
             // ونُلغي التسليح بعد كل تشغيلة فيعرض الزر «مطفأ» ويطلب موافقة جديدة للتشغيلة القادمة.
             releaseProjection()
             RunVideoRecorder.updateState(false, false, "off", "انتهت التشغيلة — أعد التسليح (موافقة جديدة) للتشغيلة القادمة")

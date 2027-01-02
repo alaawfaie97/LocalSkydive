@@ -52,7 +52,7 @@ fun interface McpToolExecutor {
 
 /**
  * Embedded HTTP/1.1 MCP JSON-RPC 2.0 server (inspired by DroidPod, Mobilerun, Phone MCP, DroidBridge).
- * Allows external MCP clients (Claude Desktop, Hermes, OpenClaw, Cursor) to inspect and safely
+ * Allows external MCP clients to inspect and safely
  * drive the phone over localhost or authenticated LAN with Bearer token protection.
  */
 object LocalMcpServer {

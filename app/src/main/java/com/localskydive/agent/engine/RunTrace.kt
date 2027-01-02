@@ -25,7 +25,7 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
 /**
- * بطاقة t_c367c780 — «أثر حقيقي (ground truth trace) لكل تشغيلة»:
+ * «أثر حقيقي (ground truth trace) لكل تشغيلة»:
  * على كل أمر ينفّذه الوكيل يُنشأ مجلد `filesDir/runs/<runId>/` يحوي:
  *  - `frames/step_0001.jpg` … لقطة شاشة كاملة (native resolution) لكل خطوة + `step_0001_sent.jpg`
  *    = نفس صورة JPEG (base64) التي أُرسلت للموديل فعلاً (بوسوم SoM إن وُجدت).
@@ -61,7 +61,7 @@ data class TraceAction(
     val source: String = "model",
     val ok: Boolean = true,
     val note: String = "",
-    /** t_af110425: محاولة إجراء ممنوعة/مرفوضة لم تُنفَّذ (حارس أمان، Anti-Loop…) — ok=false + سبب المنع. */
+    /** محاولة إجراء ممنوعة/مرفوضة لم تُنفَّذ (حارس أمان، Anti-Loop…) — ok=false + سبب المنع. */
     val blocked: Boolean = false,
     val blockReason: String = ""
 )
@@ -126,7 +126,7 @@ object RunTraceFormat {
     const val UI_DIR = "ui"
     const val TIMELINE_FILE = "timeline.jsonl"
     const val META_FILE = "run_meta.json"
-    /** t_af110425: التقرير الكامل النصي للتشغيلة داخل مجلدها (يدخل في ZIP الأثر تلقائياً). */
+    /** التقرير الكامل النصي للتشغيلة داخل مجلدها (يدخل في ZIP الأثر تلقائياً). */
     const val LOG_FILE = "log.txt"
     const val VIDEO_FILE = "screen.mp4"
     const val FRAME_PREFIX = "step_"
@@ -516,7 +516,7 @@ object RunTraceFiles {
     }
 
     /**
-     * t_af110425: يكتب `log.txt` داخل مجلد التشغيلة = نفس التقرير الكامل الذي ينسخه علاء بزر النسخ
+     * يكتب `log.txt` داخل مجلد التشغيلة = نفس التقرير الكامل الذي ينسخه المستخدم بزر النسخ
      * (RUN SUMMARY + FACTS + ERRORS + AGENT & SPEED LOG FULL) من لقطة [RunJournal] — يدخل في ZIP
      * الأثر تلقائياً لأن [zipDir] يضغط المجلد كله. يرجع false إذا اللقطة null.
      */
@@ -656,7 +656,7 @@ object RunTrace {
     private var command = ""
     private var videoRequested = false
     private var storageOk = true
-    /** t_39b27dbf: عدّادات لكل runId (كي لا تختلط كتابة تشغيلة سابقة بتشغيلة جديدة بعد begin المزدوج/المتتالي). */
+    /** عدّادات لكل runId (كي لا تختلط كتابة تشغيلة سابقة بتشغيلة جديدة بعد begin المزدوج/المتتالي). */
     private val framesByRun = HashMap<String, Int>()
     private val stepsByRun = HashMap<String, Int>()
     private var pending: PendingStep? = null
@@ -671,7 +671,7 @@ object RunTrace {
     /**
      * بدء تشغيلة جديدة: ينشئ `runs/<runId>/` (frames/taps/ui)، يمسح الأقدم (يبقي آخر 3)، يكتب
      * `run_meta.json` الأولي، ويبدأ تسجيل الشاشة إن كان [RunVideoRecorder] مسلّحاً.
-     * t_39b27dbf: حارس begin المزدوج — لو كانت هناك تشغيلة نشطة تُنهى أولاً (كتابتها الختامية
+     * حارس begin المزدوج — لو كانت هناك تشغيلة نشطة تُنهى أولاً (كتابتها الختامية
      * بقيمها المقبوضة وقت الإنهاء) قبل بدء الجديدة.
      */
     fun begin(context: Context, command: String, prefs: AgentPreferences): String? {
@@ -734,7 +734,7 @@ object RunTrace {
             } catch (_: Throwable) {
                 null
             }
-            // t_39b27dbf: قيم الرأس (startedAt/command) تُقبض وقت begin وتُمرَّر صراحةً (لا تُقرأ من الحالة
+            // قيم الرأس (startedAt/command) تُقبض وقت begin وتُمرَّر صراحةً (لا تُقرأ من الحالة
             // الحيّة وقت الكتابة الختامية حيث تكون تشغيلة أخرى قد بدأت).
             val initialMeta = buildMeta(
                 runId = runId,
@@ -851,7 +851,7 @@ object RunTrace {
     }
 
     /**
-     * t_af110425: تسجيل محاولة إجراء **ممنوعة/مرفوضة** لم تُنفَّذ (حارس أمان، Anti-Loop، عنصر غير
+     * تسجيل محاولة إجراء **ممنوعة/مرفوضة** لم تُنفَّذ (حارس أمان، Anti-Loop، عنصر غير
      * موجود…) في `timeline.jsonl` بسطر فيه kind/العنصر/السبب/ok=false/blocked=true + سبب المنع.
      */
     fun noteBlockedAction(
@@ -874,7 +874,7 @@ object RunTrace {
         )
     }
 
-    /** اختصار لنقر «القرار السريع» (Decision2) بلا سبب نصي من الموديل. (t_39b27dbf: حُذف noteDecision2Tap الميت) */
+    /** اختصار لنقر «القرار السريع» (Decision2) بلا سبب نصي من الموديل. */
     fun noteDecision2Scroll(direction: String) {
         noteAction(kind = "scroll", text = direction, reason = "قرار سريع Decision2", source = "decision2")
     }
@@ -949,7 +949,7 @@ object RunTrace {
             if (cur == null) return
             rid = cur
             dir = runDirRef
-            // t_39b27dbf: نقبض قيم الرأس/الجرد وقت الإنهاء (لا وقت تنفيذ الكتابة الختامية على الخيط الخلفي).
+            // نقبض قيم الرأس/الجرد وقت الإنهاء (لا وقت تنفيذ الكتابة الختامية على الخيط الخلفي).
             started = startedAtMs
             cmd = command
             videoReq = videoRequested
@@ -998,7 +998,7 @@ object RunTrace {
                 RunTraceFiles.writeTextAtomic(File(finalDir, RunTraceFormat.META_FILE), RunTraceFormat.metaJson(meta))
             } catch (_: Throwable) {
             }
-            // t_af110425: log.txt داخل مجلد التشغيلة = التقرير الكامل (يدخل في ZIP بدون إرسال اللوق لحاله)
+            // log.txt داخل مجلد التشغيلة = التقرير الكامل (يدخل في ZIP بدون إرسال اللوق لحاله)
             try {
                 RunTraceFiles.writeRunLog(finalDir, journalSnap)
             } catch (_: Throwable) {
@@ -1082,7 +1082,7 @@ object RunTrace {
     }
 
     /**
-     * يبني `RunTraceMeta` من قيم **مقبوضة وقت begin/finish** (t_39b27dbf) — لا يقرأ startedAtMs/command
+     * يبني `RunTraceMeta` من قيم **مقبوضة وقت begin/finish** — لا يقرأ startedAtMs/command
      * من الحالة الحيّة وقت الكتابة على الخيط الخلفي (قد تكون تشغيلة جديدة بدأت وغيّرتها)، وجرد
      * [RunJournal] يُمرَّر كلقطة مقبوضة وقت النداء.
      */
@@ -1173,7 +1173,7 @@ object RunTrace {
             val root = runsRootOf(appCtx)
             val exclude = setOfNotNull(activeRunId)
             val dir = RunTraceFiles.latestRunDir(root, exclude) ?: return null
-            // t_af110425: حدّث log.txt قبل الضغط من لقطة الدفتر الحيّة — عبر خيط الكتابة الواحد
+            // حدّث log.txt قبل الضغط من لقطة الدفتر الحيّة — عبر خيط الكتابة الواحد
             // (حتى لا يتزاحم مع كتابة finish الختامية على نفس log.txt.tmp) ثم انتظر إتمامها.
             if (activeRunId == null) {
                 try {

@@ -53,7 +53,7 @@
 - **🕸️ Long-Term Memory:** Persistent preferences, facts, and entity relations with hybrid recall.
 
 ### 7. Built-in MCP Server & External MCP Client
-- **On-Device MCP Server (JSON-RPC):** Expose your Android device's screen reading, gestures, notifications, and tools to external AI agents (e.g. Claude Desktop or local MCP clients) over localhost or Wi-Fi LAN with Bearer token auth.
+- **On-Device MCP Server (JSON-RPC):** Expose your Android device's screen reading, gestures, notifications, and tools to external AI agents (e.g. desktop or local MCP clients) over localhost or Wi-Fi LAN with Bearer token auth.
 - **External MCP Client & Managed Hub:** Connect LocalSkydive to external MCP servers with granular approval policies and invoke their tools from the agent loop.
 
 ### 8. Safety Guardrails & Floating Assistant

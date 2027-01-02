@@ -11,7 +11,7 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * تقرير التشغيلة القابل للنسخ (زر «نسخ كل اللوقات») — بطاقة t_47d89ce3.
+ * تقرير التشغيلة القابل للنسخ (زر «نسخ كل اللوقات»).
  *
  * المشكلة التي تحلها هذه الملفات:
  *  1) اللوق في `AgentState.logs` كان مقصوصاً على آخر 120 سطراً (`take(120)`) فتضيع بداية التشغيلة.
@@ -208,7 +208,7 @@ object RunReport {
     const val FULL_LOG_HEADER_PREFIX = "=== AGENT & SPEED LOG FULL"
 
     /**
-     * t_39b27dbf: إلحاق سطر بدفتر محدود — إذا بلغ [lines] الحد [max] يُحذف الأقدم أولاً
+     * إلحاق سطر بدفتر محدود — إذا بلغ [lines] الحد [max] يُحذف الأقدم أولاً
      * (يحتفظ بآخر max سطر). يعيد true إذا أُسقط سطر قديم.
      */
     fun appendBoundedLine(lines: MutableList<String>, line: String, max: Int): Boolean {
@@ -223,7 +223,7 @@ object RunReport {
     }
 
     /**
-     * t_39b27dbf: تطبيق نتيجة التحقق اللاحق على حقيقة الهدف (نقية — تُختبر بالوحدة).
+     * تطبيق نتيجة التحقق اللاحق على حقيقة الهدف (نقية — تُختبر بالوحدة).
      * مطابقة أدق: اليوزرنيم يساوي الهدف أو يظهر كتوكن مستقل بحدود [^a-z0-9._-] — لا `contains` خاماً
      * يخلط `@john_doe` مع `@john_doe_2`. تعدّل آخر حقيقة مطابقة في [facts]؛ تعيد true إن وُجدت.
      */
@@ -411,7 +411,7 @@ object RunJournal {
             val tagged = RunReport.tagLogLine(rawLogEntry)
             val withContext = RunReport.applyStepContext(tagged, stepContext)
             val line = "[$ts] $withContext"
-            // t_39b27dbf: يحتفظ بآخر MAX_KEPT_LINES سطر (الأقدم يُسقط) بدل التجمد عند الحد.
+            // يحتفظ بآخر MAX_KEPT_LINES سطر (الأقدم يُسقط) بدل التجمد عند الحد.
             if (RunReport.appendBoundedLine(logLines, line, MAX_KEPT_LINES)) droppedOldLines++
             RunReport.extractStepNumber(rawLogEntry)?.let { if (it > steps) steps = it }
             RunReport.extractSkippedTarget(rawLogEntry)?.let { skipped.add(it) }
@@ -457,7 +457,7 @@ object RunJournal {
         extraEvidence: String = ""
     ) {
         synchronized(lock) {
-            // t_39b27dbf: مطابقة أدق (يساوي/حدود التوكن) بدل contains الخام.
+            // مطابقة أدق (يساوي/حدود التوكن) بدل contains الخام.
             RunReport.applyFactVerify(facts, target, verify, result, extraEvidence)
         }
     }

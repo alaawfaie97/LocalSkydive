@@ -30,7 +30,7 @@ import java.util.Locale
 import java.util.zip.ZipInputStream
 
 /**
- * بطاقة t_c367c780 — اختبارات وحدة نقية (JVM · بلا أندرويد/جوال) لأثر التشغيلة:
+ * اختبارات وحدة نقية (JVM · بلا أندرويد/جوال) لأثر التشغيلة:
  * بناء مسار التشغيلة/runId، تسمية الفريمات، بناء سطر timeline.jsonl و run_meta.json وشجرة UI،
  * كتابة/إلحاق الملفات، تقليم التشغيلات القديمة (prune)، حارس المساحة، بناء ZIP، وهندسة علامة النقر.
  */
@@ -561,7 +561,7 @@ class RunTraceTest {
         assertEquals(0L, RunTraceFiles.dirSizeBytes(File(root, "missing")))
     }
 
-    // ==================== 8) t_af110425: المحاولات الممنوعة في timeline + log.txt داخل ZIP ====================
+    // ==================== 8) المحاولات الممنوعة في timeline + log.txt داخل ZIP ====================
 
     @Test
     fun actionJson_blockedAttempt_marksOkFalseBlockedTrueAndReason() {

@@ -3647,7 +3647,7 @@ object AgentOrchestrator {
     }
 
     /**
-     * logggg (ملاحظة علاء): قبل تنفيذ نقر Decision2 (el_N) تحقق من لقطة طازجة أن العنصر لسا موجوداً
+     * قبل تنفيذ نقر Decision2 (el_N) تحقق من لقطة طازجة أن العنصر لسا موجوداً
      * بنفس التسمية/الـviewId وأنه غير مغطى بالكيبورد (IME) — وإلا يُسلَّم الدور للنموذج الرئيسي.
      */
     private fun isDecision2TapTargetStillFresh(

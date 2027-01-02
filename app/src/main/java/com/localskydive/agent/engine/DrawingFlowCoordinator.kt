@@ -305,7 +305,7 @@ internal object DrawingFlowCoordinator {
             state, safePaths, durationMs, fallback = false,
             stylusEligible = stylusEligible, screenW = w, screenH = h
         )
-        // t_c367c780: تسجيل إيماءة الرسم الفعلية في timeline.jsonl (النمط/عدد النقاط/الوصف/المنفّذ)
+        // تسجيل إيماءة الرسم الفعلية في timeline.jsonl (النمط/عدد النقاط/الوصف/المنفّذ)
         RunTrace.noteAction(
             kind = actionKind,
             text = "${paths.size} path(s) / ${paths.sumOf { it.size }} pts",

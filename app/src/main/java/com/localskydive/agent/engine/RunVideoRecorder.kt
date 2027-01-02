@@ -7,7 +7,7 @@ import androidx.core.content.ContextCompat
 import java.io.File
 
 /**
- * بطاقة t_c367c780 — تحكم تسجيل الشاشة مع التشغيلة (MediaProjection · يبدأ فقط بعد موافقة صريحة).
+ * تحكم تسجيل الشاشة مع التشغيلة (MediaProjection · يبدأ فقط بعد موافقة صريحة).
  *
  * - «موافقة مرة لكل جلسة»: [arm] يُستدعى من Activity بعد `createScreenCaptureIntent()` بنجاح؛ يحفظ
  *   الموافقة (تُستهلك مرة واحدة عند `getMediaProjection`) ويشغّل [RunVideoService] كخدمة أمامية

@@ -54,7 +54,7 @@ class AgentWidgetTest {
         assertEquals(22, AgentWidgetFormat.MAX_BUTTON_LABEL_CHARS)
         assertEquals(6, AgentWidgetFormat.MAX_SUFFIX_CHARS)
         assertEquals(100, AgentWidgetFormat.PROGRESS_MAX)
-        assertEquals(500, AgentWidgetPrompt.MAX_DESCRIPTION_CHARS)
+        assertEquals(1200, AgentWidgetPrompt.MAX_DESCRIPTION_CHARS)
     }
 
     @Test

@@ -15,13 +15,14 @@ import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * ناطق الإجابات الصوتية:
- *  - android_tts: Android TTS المحلي (صوت الجهاز).
- *  - gemini_tts: Gemini 3.8 Flash TTS عبر [GeminiTtsClient] (عربي أفضل بكثير).
- *  - auto (الافتراضي): جوجل إن توفّر مفتاح Gemini، وإلا/وعند الفشل ← صوت الجهاز.
+ * Voice reply speaker:
+ *  - android_tts: local Android TTS (device voice).
+ *  - edge_tts: free Microsoft Edge Neural TTS via [EdgeTtsClient] (online, no API key).
+ *  - gemini_tts: Gemini 3.8 Flash TTS via [GeminiTtsClient] (falls back to Edge TTS, then Device TTS).
+ *  - auto (default): Gemini TTS when a key is available and healthy -> Edge TTS (free) -> Device TTS.
  *
- * التوجيه يتم في [speak] حسب `AgentPreferences.voiceOutMode` (أو [setMode])،
- * والفشل المتكرر (حدّان متتاليان) يتخطى جوجل مؤقتاً 60 ثانية لتجنّب التأخير.
+ * Routing happens in [speak] using `AgentPreferences.voiceOutMode` (or [setMode]).
+ * Consecutive Gemini failures (2 in a row) cool down Google for 60s to avoid latency.
  */
 object TtsSpeaker {
     /** Freedive Phase 4 — Observer notified once when TTS finishes, fails, or is stopped. */
@@ -74,6 +75,7 @@ object TtsSpeaker {
     private var pendingText: String? = null
 
     private var gemini: GeminiTtsClient? = null
+    private var edge: EdgeTtsClient? = null
 
     private var consecutiveGeminiFailures = 0
 
@@ -86,6 +88,7 @@ object TtsSpeaker {
     fun init(context: Context) {
         val app = context.applicationContext
         if (gemini == null) gemini = GeminiTtsClient(app)
+        if (edge == null) edge = EdgeTtsClient(app)
         if (tts != null || initInFlight) return
         initInFlight = true
         ready = false
@@ -173,6 +176,15 @@ object TtsSpeaker {
             null
         }
         val mode = modeOverride ?: prefs?.voiceOutMode ?: GeminiTtsCatalog.VOICE_OUT_ANDROID
+        val normalized = GeminiTtsCatalog.normalizeVoiceOutMode(mode)
+        val edgeVoice = prefs?.ttsEdgeVoice ?: EdgeTtsCatalog.DEFAULT_VOICE
+
+        // 1) Free Edge Neural TTS mode (online, no API key required)
+        if (normalized == GeminiTtsCatalog.VOICE_OUT_EDGE) {
+            speakEdge(app, clean, edgeVoice, gen, onEngineSelected)
+            return
+        }
+
         val apiKey = prefs?.resolvedGeminiKey().orEmpty()
         val now = System.currentTimeMillis()
         val msSinceLastFailure = if (lastGeminiFailureAt <= 0L) Long.MAX_VALUE else now - lastGeminiFailureAt
@@ -184,9 +196,20 @@ object TtsSpeaker {
         )
 
         if (!decision.useGemini) {
-            val normalized = GeminiTtsCatalog.normalizeVoiceOutMode(mode)
             if (normalized == GeminiTtsCatalog.VOICE_OUT_GEMINI) {
-                log("⚠️ Gemini TTS unavailable (${decision.reason}) — using Device TTS")
+                log("⚠️ Gemini TTS unavailable (${decision.reason}) — trying fallback")
+            }
+            // In auto mode or when Gemini is unavailable: try free Edge TTS, then Device TTS.
+            if (normalized != GeminiTtsCatalog.VOICE_OUT_ANDROID) {
+                speakEdge(
+                    app = app,
+                    clean = clean,
+                    edgeVoice = edgeVoice,
+                    gen = gen,
+                    onEngineSelected = onEngineSelected,
+                    fallbackFrom = if (normalized == GeminiTtsCatalog.VOICE_OUT_GEMINI) decision.reason else null
+                )
+                return
             }
             speakAndroid(clean)
             onEngineSelected?.invoke(TtsResult(TtsResult.ENGINE_ANDROID, decision.reason))
@@ -207,7 +230,7 @@ object TtsSpeaker {
                 voiceName = voiceName,
                 style = style
             )
-            // استُبدل الطلب بنطق أحدث أو أُلغي: تجاهل بصمت بلا fallback
+            // Superseded by a newer speech request or cancelled: ignore silently without fallback
             if (generation.get() != gen) return@launch
             res.onSuccess { ms ->
                 consecutiveGeminiFailures = 0
@@ -219,11 +242,44 @@ object TtsSpeaker {
                 consecutiveGeminiFailures += 1
                 lastGeminiFailureAt = System.currentTimeMillis()
                 val reason = err.message ?: err.javaClass.simpleName
-                log("⚠️ Gemini TTS failed — using Device TTS ($reason)")
-                if (generation.get() == gen) {
-                    speakAndroid(clean)
-                    onEngineSelected?.invoke(TtsResult(TtsResult.ENGINE_ANDROID, reason))
-                }
+                if (generation.get() != gen) return@onFailure
+                log("⚠️ Gemini TTS failed ($reason) — falling back to Edge TTS")
+                speakEdge(app, clean, edgeVoice, gen, onEngineSelected, fallbackFrom = reason)
+            }
+        }
+    }
+
+    private fun speakEdge(
+        app: Context,
+        clean: String,
+        edgeVoice: String,
+        gen: Int,
+        onEngineSelected: ((TtsResult) -> Unit)?,
+        fallbackFrom: String? = null
+    ) {
+        val client = edge ?: EdgeTtsClient(app).also { edge = it }
+        speaking = true
+        currentUtteranceId = "edge_tts_$gen"
+        scope.launch {
+            val res = client.speak(clean, edgeVoice)
+            if (generation.get() != gen) return@launch
+            res.onSuccess { ms ->
+                val label = EdgeTtsCatalog.labelFor(edgeVoice)
+                log("🔊 [Edge TTS · $label] Spoken free (${ms}ms)")
+                finishUtterance(true)
+                onEngineSelected?.invoke(
+                    TtsResult(
+                        engine = TtsResult.ENGINE_EDGE,
+                        fallbackReason = fallbackFrom,
+                        modelLabel = "$label · ${ms}ms"
+                    )
+                )
+            }.onFailure { err ->
+                if (generation.get() != gen) return@onFailure
+                val reason = err.message ?: err.javaClass.simpleName
+                log("⚠️ Edge TTS failed — using Device TTS ($reason)")
+                speakAndroid(clean)
+                onEngineSelected?.invoke(TtsResult(TtsResult.ENGINE_ANDROID, reason))
             }
         }
     }
@@ -275,6 +331,10 @@ object TtsSpeaker {
         }
         try {
             gemini?.stop()
+        } catch (_: Exception) {
+        }
+        try {
+            edge?.stop()
         } catch (_: Exception) {
         }
     }

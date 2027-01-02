@@ -200,7 +200,9 @@ object WidgetJsonPath {
 }
 
 object WidgetTimes {
-    private val CLOCK = Regex("""(?<!\d)(\d{1,2}):(\d{2})(?::\d{2})?\s*([AaPp][Mm])?""")
+    private val CLOCK = Regex(
+        """(?<!\d)(\d{1,2}):(\d{2})(?::\d{2})?[\s\u00A0\u202F\u200E\u200F]*(?:([AaPp]\.?[Mm]\.?)(?![A-Za-z])|(صباح[ا\u064B]*|مساء[ا\u064B]*|[صم]\.?)(?![\u0621-\u064A]))?"""
+    )
     private val LOCAL_ISO = Regex("""^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2})?""")
     private val UNIX = Regex("""^\d{10}$""")
 
@@ -227,9 +229,11 @@ object WidgetTimes {
     fun clock(raw: String): LocalTime? {
         val m = CLOCK.find(AgentWidgetFormat.latinDigits(raw)) ?: return null
         var hour = m.groupValues[1].toInt()
-        when (m.groupValues[3].lowercase()) {
-            "pm" -> if (hour < 12) hour += 12
-            "am" -> if (hour == 12) hour = 0
+        val en = m.groupValues[3].lowercase()
+        val ar = m.groupValues[4]
+        when {
+            en.startsWith("p") || ar.startsWith("م") -> if (hour in 1..11) hour += 12
+            en.startsWith("a") || ar.startsWith("ص") -> if (hour == 12) hour = 0
         }
         val minute = m.groupValues[2].toInt()
         return if (hour in 0..23 && minute in 0..59) LocalTime.of(hour, minute) else null
@@ -293,11 +297,15 @@ object WidgetTemplate {
     const val MAX_TEMPLATE_CHARS = 240
     const val UNKNOWN = "—"
     private val TOKEN = Regex("""\{([^{}]*)\}""")
-    private val BUILTINS = setOf("battery", "notifications", "date", "day")
+    private val BUILTINS = setOf("battery", "notifications", "date", "day", "fields:configured")
     val DERIVED = setOf("next_label", "next_time", "next_progress", "updated", "title", "big") + (1..6).map { "line$it" }
     const val DAYS_TO = "days_to"
     private val FILTERS = setOf("time", "round", "pct")
+    private val FIELD_PROPS = setOf("date", "prev", "prev_date", "delta", "rate")
+    private val ITEM_PROPS = setOf("id", "label", "subtitle", "progress", "status", "color", "score")
+    private val ITEMS_AGGS = setOf("count", "red", "yellow", "green", "all_green")
     private val CONDITION = Regex("""^(.+?)\s*(!=|=|<|>)\s*(.+)$""")
+    private val COMPOUND_OP = Regex("""<=|>=|!=|=|<|>|\band\b|\bor\b|\bnot\b|&&|\|\||!""", RegexOption.IGNORE_CASE)
 
     fun isTemplate(text: String): Boolean = text.contains('{') || text.contains('}')
 
@@ -308,30 +316,67 @@ object WidgetTemplate {
         return parts[0] to parts.drop(1)
     }
 
-    fun errors(text: String, ids: Set<String>, derived: Boolean = false): List<String> {
+    /** [ids] contains data IDs, plus `var:id`, `field:id`, and `calc:id`. */
+    fun errors(text: String, ids: Set<String>, derived: Boolean = false, itemCount: Int = 0): List<String> {
         if (!isTemplate(text)) return emptyList()
         val out = ArrayList<String>()
         if (isTemplate(literal(text))) out.add("unbalanced {} braces")
         for (m in TOKEN.findAll(text)) {
-            val (ref, filters) = split(m.groupValues[1])
-            val id = ref.substringBefore(':', "")
-            when {
-                ref in BUILTINS || (derived && ref in DERIVED) -> Unit
-                id == DAYS_TO -> if (WidgetTimes.daysTo(ref.substringAfter(':'), LocalDate.now()) == null) {
-                    out.add("{${ref.take(30)}}: use MM-DD (yearly) or YYYY-MM-DD")
-                }
-                id == "var" -> if (ref !in ids) out.add("the variable “${ref.take(20)}” is not defined in vars")
-                id.isEmpty() || ref.substringAfter(':').isBlank() -> out.add("unknown variable “{${ref.take(30)}}”")
-                id !in ids -> out.add("the source “${id.take(16)}” is not defined in data")
-            }
-            filters.firstOrNull { it !in FILTERS }?.let { out.add("unknown filter “${it.take(16)}” (allowed: time · round · pct)") }
+            tokenError(m.groupValues[1], ids, derived, itemCount)?.let { out.add(it) }
         }
         return out
     }
 
+    /** Validates a single reference without surrounding `{}` braces. */
+    fun tokenError(rawToken: String, ids: Set<String>, derived: Boolean = false, itemCount: Int = 0): String? {
+        val (ref, filters) = split(rawToken)
+        val badFilter = filters.firstOrNull { it !in FILTERS }
+        if (badFilter != null) return "unknown filter “${badFilter.take(16)}” (allowed: time · round · pct)"
+        val id = ref.substringBefore(':', "")
+        val rest = ref.substringAfter(':', "")
+        return when {
+            ref in BUILTINS || (derived && ref in DERIVED) -> null
+            id == DAYS_TO -> if (WidgetTimes.daysTo(rest, LocalDate.now()) == null) {
+                "{${ref.take(30)}}: use MM-DD (yearly) or YYYY-MM-DD"
+            } else null
+            id == "var" -> if (ref !in ids) "the variable “${ref.take(20)}” is not defined in vars" else null
+            id == "field" -> {
+                val fid = rest.substringBefore('.')
+                val prop = if (rest.contains('.')) rest.substringAfter('.') else ""
+                when {
+                    fid.isEmpty() || "field:$fid" !in ids -> "the field “${fid.take(20)}” is not defined in fields"
+                    prop.isNotEmpty() && prop !in FIELD_PROPS -> "unknown field property “$prop”"
+                    else -> null
+                }
+            }
+            id == "calc" -> if (rest.isEmpty() || "calc:$rest" !in ids) "the calc “${rest.take(20)}” is not defined in calc" else null
+            id == "item" -> {
+                val idxStr = rest.substringBefore('.')
+                val prop = if (rest.contains('.')) rest.substringAfter('.') else ""
+                val idx = idxStr.toIntOrNull()
+                when {
+                    idx == null || idx !in 0 until itemCount -> "item index “${idxStr.take(6)}” is not found in items (count $itemCount)"
+                    prop !in ITEM_PROPS -> "unknown item property “$prop”"
+                    else -> null
+                }
+            }
+            id == "items" -> when {
+                itemCount <= 0 -> "{items:$rest} requires items"
+                rest !in ITEMS_AGGS -> "unknown items aggregation “${rest.take(16)}”"
+                else -> null
+            }
+            id.isEmpty() || rest.isBlank() -> "unknown variable “{${ref.take(30)}}”"
+            id !in ids -> "the source “${id.take(16)}” is not defined in data"
+            else -> null
+        }
+    }
+
     fun missing(text: String, snapshot: WidgetDataSnapshot): List<String> = TOKEN.findAll(text)
         .map { it.groupValues[1] }
-        .filter { split(it).first.let { r -> r !in BUILTINS && r !in DERIVED } && value(it, snapshot) == null }
+        .filter {
+            split(it).first.let { r -> r !in BUILTINS && r !in DERIVED && !r.startsWith("items:") } &&
+                value(it, snapshot) == null
+        }
         .toList()
 
     fun render(text: String, snapshot: WidgetDataSnapshot): String =
@@ -346,10 +391,18 @@ object WidgetTemplate {
         return WidgetJsonPath.numbers(s.web[ref.substringBefore(':', "")], ref.substringAfter(':'))
     }
 
-    fun isCondition(text: String): Boolean = CONDITION.matches(text)
+    fun isCondition(text: String): Boolean =
+        CONDITION.matches(text) || (COMPOUND_OP.containsMatchIn(text) && WidgetExpr.validate(text) == null)
 
     fun test(condition: String, s: WidgetDataSnapshot): Boolean {
-        val m = CONDITION.find(condition) ?: return true
+        if (COMPOUND_OP.containsMatchIn(condition) &&
+            (condition.contains("<=") || condition.contains(">=") || condition.contains("(") ||
+                condition.contains("&&") || condition.contains("||") || condition.contains("!") ||
+                Regex("""\b(and|or|not)\b""", RegexOption.IGNORE_CASE).containsMatchIn(condition))
+        ) {
+            return WidgetExpr.evalBool(condition, s.today) { value(it, s) } ?: false
+        }
+        val m = CONDITION.find(condition) ?: return WidgetExpr.evalBool(condition, s.today) { value(it, s) } ?: true
         val a = (renderOrNull(m.groupValues[1], s) ?: return false).trim()
         val b = (renderOrNull(m.groupValues[3], s) ?: return false).trim()
         val x = a.toDoubleOrNull()
@@ -363,6 +416,8 @@ object WidgetTemplate {
         }
     }
 
+    internal fun resolveToken(token: String, s: WidgetDataSnapshot): String? = value(token, s)
+
     private fun value(token: String, s: WidgetDataSnapshot): String? {
         val (ref, filters) = split(token)
         var v: String? = when (ref) {
@@ -370,9 +425,53 @@ object WidgetTemplate {
             "notifications" -> "${s.notificationCount.coerceAtLeast(0)}"
             "date" -> s.today.toString()
             "day" -> dayName(s.today.dayOfWeek)
+            "fields:configured" -> if (s.fieldsConfigured) "1" else "0"
             in DERIVED -> s.extra[ref]
-            else -> if (ref.startsWith("$DAYS_TO:")) WidgetTimes.daysTo(ref.substringAfter(':'), s.today)?.toString()
-            else if (ref.startsWith("var:")) s.vars[ref.substring(4)]?.toString() else WidgetJsonPath.read(s.web[ref.substringBefore(':', "")], ref.substringAfter(':'))
+            else -> when {
+                ref.startsWith("$DAYS_TO:") -> WidgetTimes.daysTo(ref.substringAfter(':'), s.today)?.toString()
+                ref.startsWith("var:") -> s.vars[ref.substring(4)]?.toString()
+                ref.startsWith("field:") -> {
+                    val rest = ref.substring(6)
+                    val fid = rest.substringBefore('.')
+                    val prop = if (rest.contains('.')) rest.substringAfter('.') else ""
+                    val entry = s.fields[fid]
+                    if (entry == null) null else when (prop) {
+                        "" -> entry.value
+                        "date" -> entry.updatedDate.ifEmpty { s.today.toString() }
+                        "prev" -> entry.prevValue.ifEmpty { entry.value }
+                        "prev_date" -> entry.prevDate.ifEmpty { entry.updatedDate.ifEmpty { s.today.toString() } }
+                        "delta" -> WidgetExpr.formatNumber(entry.delta())
+                        "rate" -> WidgetExpr.formatNumber(entry.ratePerDay())
+                        else -> null
+                    }
+                }
+                ref.startsWith("calc:") -> s.calcs[ref.substring(5)]
+                ref.startsWith("item:") -> {
+                    val rest = ref.substring(5)
+                    val idx = rest.substringBefore('.').toIntOrNull()
+                    val prop = if (rest.contains('.')) rest.substringAfter('.') else ""
+                    val item = idx?.let { s.rankedItems.getOrNull(it) }
+                    if (item == null) null else when (prop) {
+                        "id" -> item.id
+                        "label" -> item.label
+                        "subtitle" -> item.subtitle
+                        "progress" -> item.progress.toString()
+                        "status" -> item.status
+                        "color" -> item.color
+                        "score" -> WidgetExpr.formatNumber(item.score)
+                        else -> null
+                    }
+                }
+                ref.startsWith("items:") -> when (ref.substring(6)) {
+                    "count" -> s.rankedItems.size.toString()
+                    "red" -> s.rankedItems.count { it.status == "red" }.toString()
+                    "yellow" -> s.rankedItems.count { it.status == "yellow" }.toString()
+                    "green" -> s.rankedItems.count { it.status == "green" }.toString()
+                    "all_green" -> if (s.rankedItems.isNotEmpty() && s.rankedItems.all { it.status == "green" }) "1" else "0"
+                    else -> null
+                }
+                else -> WidgetJsonPath.read(s.web[ref.substringBefore(':', "")], ref.substringAfter(':'))
+            }
         }
         for (f in filters) {
             v = v?.let {

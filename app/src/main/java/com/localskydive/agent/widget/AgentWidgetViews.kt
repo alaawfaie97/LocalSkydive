@@ -12,6 +12,7 @@ import android.widget.RemoteViews
 import com.localskydive.agent.MainActivity
 import com.localskydive.agent.R
 import com.localskydive.agent.ui.WidgetDesignerActivity
+import com.localskydive.agent.ui.WidgetInputActivity
 
 object AgentWidgetViews {
     private val LINE_IDS = intArrayOf(
@@ -102,7 +103,14 @@ object AgentWidgetViews {
 
         rv.setViewVisibility(R.id.txtWidgetBadge, if (snapshot.webStale) View.VISIBLE else View.GONE)
         rv.setTextViewText(R.id.txtWidgetBadge, resolved.updatedLabel)
-        if (interactive) rv.setOnClickPendingIntent(R.id.widgetCanvasRoot, refreshPendingIntent(context, widgetId))
+        if (interactive) {
+            val rootIntent = if (spec.fields.isNotEmpty() && spec.data.isEmpty()) {
+                editPendingIntent(context, widgetId, "", ((widgetId and 0xFFFF) * 100) + 39)
+            } else {
+                refreshPendingIntent(context, widgetId)
+            }
+            rv.setOnClickPendingIntent(R.id.widgetCanvasRoot, rootIntent)
+        }
         return rv
     }
 
@@ -136,6 +144,7 @@ object AgentWidgetViews {
             WidgetButton.OPEN_URL -> activity(Intent(Intent.ACTION_VIEW, Uri.parse(button.target)))
             WidgetButton.OPEN_APP -> context.packageManager.getLaunchIntentForPackage(button.target)?.let { activity(it) }
                 ?: refreshPendingIntent(context, widgetId)
+            WidgetButton.EDIT -> editPendingIntent(context, widgetId, button.target, code)
             else -> PendingIntent.getBroadcast(
                 context,
                 code,
@@ -148,6 +157,21 @@ object AgentWidgetViews {
                 flags
             )
         }
+    }
+
+    private fun editPendingIntent(context: Context, widgetId: Int, fieldId: String, requestCode: Int): PendingIntent {
+        val intent = Intent(context, WidgetInputActivity::class.java).apply {
+            data = Uri.parse("skydive://agent-widget/$widgetId/edit/$fieldId")
+            putExtra(WidgetInputActivity.EXTRA_WIDGET_ID, widgetId)
+            putExtra(WidgetInputActivity.EXTRA_FIELD_ID, fieldId)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+        return PendingIntent.getActivity(
+            context,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
     }
 
     private fun refreshPendingIntent(context: Context, widgetId: Int): PendingIntent = PendingIntent.getBroadcast(

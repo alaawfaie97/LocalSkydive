@@ -46,15 +46,23 @@ object AgentWidgetData {
         } catch (_: Throwable) {
             0
         }
+        val today = LocalDate.now()
+        val (fieldValues, fieldsConfigured) = try {
+            WidgetStateStore.loadFields(appCtx, designId, spec?.fields.orEmpty(), today)
+        } catch (_: Throwable) {
+            emptyMap<String, WidgetFieldEntry>() to false
+        }
         return WidgetDataSnapshot(
             batteryPercent = battery,
             notificationCount = notificationCount,
-            today = LocalDate.now(),
+            today = today,
             web = web.values,
             webAtMs = web.atMs,
             webStale = web.stale,
             varDefs = spec?.vars.orEmpty(),
-            vars = WidgetStateStore.load(appCtx, designId, spec?.vars.orEmpty(), LocalDate.now())
+            vars = WidgetStateStore.load(appCtx, designId, spec?.vars.orEmpty(), today),
+            fields = fieldValues,
+            fieldsConfigured = fieldsConfigured
         )
     }
 }

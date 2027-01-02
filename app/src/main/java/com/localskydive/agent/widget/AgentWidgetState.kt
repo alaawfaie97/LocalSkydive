@@ -74,4 +74,28 @@ object WidgetStateStore {
             false
         }
     }
+
+    private fun fieldsCore(ctx: Context): WidgetFieldStoreCore =
+        WidgetFieldStoreCore(File(WidgetSpecStore.file(ctx).parentFile, "fields.json"))
+
+    fun loadFields(
+        ctx: Context,
+        designId: String,
+        fields: List<WidgetField>,
+        today: LocalDate
+    ): Pair<Map<String, WidgetFieldEntry>, Boolean> = synchronized(lock) {
+        if (fields.isEmpty()) emptyMap<String, WidgetFieldEntry>() to false
+        else fieldsCore(ctx).load(designId, fields, today)
+    }
+
+    fun saveFields(
+        ctx: Context,
+        designId: String,
+        fields: List<WidgetField>,
+        updates: Map<String, String>,
+        today: LocalDate,
+        prevOverrides: Map<String, Pair<String, String>> = emptyMap()
+    ): Boolean = synchronized(lock) {
+        fieldsCore(ctx).save(designId, fields, updates, today, prevOverrides)
+    }
 }

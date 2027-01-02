@@ -41,11 +41,11 @@
 
 ### 4. Smart Voice Input (STT) & Spoken Replies (TTS)
 - **Voice Input:** Supports **Gemini Transcribe** with automatic voice activity detection (**Auto-VAD** silence cutoff), Android Online Speech, and Offline Local Speech.
-- **Spoken Replies:** Supports **Google Gemini TTS** (multiple voices & styles) and native **Android TTS** with automatic fallback.
+- **Spoken Replies:** Supports **Google Gemini TTS** (multiple voices & styles), free **Microsoft Edge Neural TTS** (`EdgeTtsClient`, 10 voices across multilingual English & Arabic dialects, zero API key required), and native **Android TTS** with automatic fallback (`Gemini → Edge Free → Device`).
 
 ### 5. Android System Tools, Shizuku & Virtual Display
 - **Built-in `AndroidToolBox`:** `list_apps`, `open_app`, `get_app_info`, `get_device_info` (including live RAM & storage stats), `open_uri`, `open_settings` (including `memory` / `device_care`), `open_saved_file` (HTML/SVG/PNG/PDF/XLSX/DOCX via `FileProvider`), `media_control`, `clipboard`, `read_file`, and `write_file`.
-- **Shizuku Integration (Optional):** Execute safe shell commands (`dumpsys`, `settings`, `pm`, `cmd media_session`) and run the agent inside an **off-screen Background Virtual Display** so you can keep using your phone while tasks run.
+- **Shizuku Integration (Optional):** Execute safe shell commands (`dumpsys`, `settings`, `pm`, `cmd media_session`), fall back to a **Shizuku Secondary UI Tree** (`SecondaryUiTreeMerger`) when primary accessibility trees are sparse or incomplete WebViews, and run the agent inside an **off-screen Background Virtual Display** so you can keep using your phone while tasks run.
 
 ### 6. Two-Tier Skill Memory & Long-Term Memory
 - **⚡ Instant Skills:** Tool-only commands are cached and replayed in `<50ms` with `0` tokens.
@@ -84,7 +84,9 @@
 - **Ground-Truth RunTrace & RunReport (`RunTrace`, `RunReport`, `RunVideoService`):**
   - Per-step native screenshots, overlaid tap coordinates, UI trees, and diffs exported as a shareable ZIP (`FileProvider` + `Downloads/LocalSkydive/`), with automatic pruning of expired runs/exports and optional `MediaProjection` MP4 recording.
 - **Phase 1 Reliability & Privileged Tooling:**
-  - **Shizuku UserService (`ISkydiveShizukuService.aidl`, `SkydiveShizukuUserService`, `ShizukuCommandPolicy`):** Policy-validated shell commands with throttled auto-binding and privileged secondary UI hierarchy dumps.
+  - **Shizuku UserService (`ISkydiveShizukuService.aidl`, `SkydiveShizukuUserService`, `ShizukuCommandPolicy`):** Policy-validated shell commands with throttled auto-binding and privileged secondary UI hierarchy dumps merged automatically via `SecondaryUiTreeMerger`.
+  - **Screenshot Retry & Diagnostics (`ScreenshotRetryPolicy`):** Retries throttled `takeScreenshot` calls, reuses fresh frames within the same step, logs exact capture failure reasons, and notifies the model whenever no image is attached.
+  - **Game / Canvas Screen Support (`CanvasScreenPolicy` + `wait` action):** Detects `SurfaceView`/`TextureView`-dominated game screens, evaluates actions by pixel diffs instead of static UI trees, stops cleanly rather than tapping blindly when captures fail, and adds a bounded `wait` action (1–5s) for loading/animations/turns.
   - **Decision Caching (`DecisionCacheStore`):** Fingerprint-keyed LRU cache for safe navigation actions with strict safety exclusions and automatic eviction on miss/aborted/rejected replay.
   - **Deterministic Flow & OCR Helpers:** `DeterministicFlowEngine` for structured guarded flows and `UnlabeledNodeOcr` for matching OCR text to unlabeled nodes.
   - **Android 17 / 16KB Alignment Checker:** `scripts/check_16kb_alignment.py` verifies ELF `LOAD` segment alignment inside APKs.
@@ -97,8 +99,9 @@
 
 ### 10. Describe-a-Widget (Live Home Screen Widgets)
 - **Describe it in your own words** (Settings → `🧩 Describe-a-Widget`): the model draws the layout and picks live data, e.g. a weather card with a chart, a water counter with a `+` button, or a countdown to an event in your calendar.
-- **Live data:** free public HTTPS JSON APIs, the phone's calendar (read only, permission asked the first time a widget needs it), battery, notification count, dates, and live countdowns. Every source is tested before saving, and values the model hard-codes without a source are rejected.
-- **Interaction:** counters, toggles, pages, refresh, and open-link/open-app buttons. A command button only opens LocalSkydive with the command typed in; nothing runs until you tap Run.
+- **Live data & expressions:** free public HTTPS JSON APIs, manual editable `fields` (via the quick-edit sheet `WidgetInputActivity`), safe `calc` expressions, ranked `items`, the phone's calendar (read only, permission asked the first time a widget needs it), battery, notification count, dates, and live countdowns (with Arabic AM/PM time parsing fixes). Every source is tested before saving, and values the model hard-codes without a source are rejected.
+- **Auto-refresh & resilience:** `WidgetSystemRefreshReceiver` automatically refreshes widgets and re-arms tick alarms on reboot (`BOOT_COMPLETED`), app updates, time/timezone changes, and midnight date changes.
+- **Interaction:** counters, toggles, quick-edit input fields, pages, refresh, and open-link/open-app buttons. A command button only opens LocalSkydive with the command typed in; nothing runs until you tap Run.
 - **Several designs at once:** each home screen widget can show a different design, and resizing switches between a wide and a compact layout. Long-press a widget → Settings to change its design.
 - **Data only, no code:** the model returns a validated JSON design (`widget/AgentWidgetSpec.kt`) that the app renders natively. Requests to local networks and IP addresses are blocked.
 - **Privacy:** your description, and data fetched from public APIs while designing, go to the AI model you selected. Calendar events are read and shown on the phone only.

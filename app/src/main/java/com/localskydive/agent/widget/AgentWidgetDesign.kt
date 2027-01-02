@@ -16,7 +16,7 @@ import kotlinx.coroutines.withContext
 import java.time.LocalDate
 
 object AgentWidgetPrompt {
-    const val MAX_DESCRIPTION_CHARS = 500
+    const val MAX_DESCRIPTION_CHARS = 1200
 
     fun schemaExample(): String = """
 {
@@ -43,7 +43,7 @@ Keys (version v=1):
 - A line or title can also be an object: {"source":"countdown","date":"YYYY-MM-DD"} · {"source":"battery"} · {"source":"notification_count"} · {"source":"date"} · {"source":"text","value":"..."}.
 - "big_number": the most important value — {"source":"template","text":"{id:path|round}"}, or battery, or notification_count, or countdown with date, or static with value; optional "suffix" (≤${AgentWidgetFormat.MAX_SUFFIX_CHARS}).
 - "progress": a 0..100 percentage — template with text, or battery, or static with value, or countdown with start and date.
-- "next_event": a live countdown to the nearest upcoming time: {"tz":"IANA zone","items":[{"label":"...","at":"HH:mm or {id:path}"}]} (up to ${WidgetNextEvent.MAX_ITEMS}). Use it whenever the request is about times or schedules.
+- "next_event": a live countdown to the nearest upcoming time: {"tz":"IANA zone","items":[{"label":"...","at":"HH:mm or {id:path} without |time"}]} (up to ${WidgetNextEvent.MAX_ITEMS}). Use it whenever the request is about times or schedules.
 - "style": {"accent":"#RRGGBB","background":"#RRGGBB","text_size":"small|medium|large"} — pick colors that suit the topic or what the user asked for.
 - "buttons": up to ${AgentWidgetFormat.MAX_BUTTONS}, like {"label":"≤${AgentWidgetFormat.MAX_BUTTON_LABEL_CHARS} characters","action":"refresh"} or {"label":"...","action":"open_url","url":"https://..."}.
 
@@ -72,14 +72,22 @@ Every element is {"type":...}. Sizes are in dp and everything is scaled automati
 - circle: x, y, size as fractions of the area (0..1, may go outside) for decoration. path: free drawing, d is an SVG path on a 100×100 board (crescent, mountains, waves, building…), color, thickness(0=fill), and size for a fixed-size icon, or leave it out to fill the layer.
 - Decoration must not run over texts: keep it at the edges or make it transparent (alpha below 30), lines and waves in path especially.
 - divider, spacer(weight), button(text, tap, bg, color).
-Fields for any element: weight (takes the remaining space), bg a color or a gradient ["#A","#B"], colors #RRGGBB or #RRGGBBAA for transparency, tap a button index in buttons (makes any element tappable), show_if a condition "{var:page}=1" or "{battery}<20", when_next with active_bg and active_color to highlight an element when its name is the next event.
+Fields for any element: weight (takes the remaining space), bg a color or a gradient ["#A","#B"], colors #RRGGBB or #RRGGBBAA for transparency or a dynamic template "{item:0.color}", tap a button index in buttons (makes any element tappable), show_if a condition "{var:page}=1" or "{calc:x}<=7 or {calc:y}<=200", when_next with active_bg and active_color to highlight an element when its name is the next event.
 Extra values inside the design: {next_label} {next_time} {next_progress} (percentage elapsed between the two events) {updated} {title}.
 For occasions and distant dates (birthday, trip, exam): make {days_to:MM-DD} a big number with the word "days", {days_to:MM-DD|pct} the value of a ring or bar, and show_if "{days_to:MM-DD}=0" for a celebration on the day itself. From the calendar, {cal:events[0].days} and {cal:events[0].days|pct} work the same way. Hide spare event rows with show_if "{cal:count}>1", and show a message when "{cal:count}=0". countdown is only for times within hours.
+
+══ Manual fields, formulas, and sorting ══
+When the user asks for manual input, saved readings, maintenance/budget/expense tracking, formulas, dynamic item ranking, or status colors (green/yellow/red), build it with these keys instead of returning unsupported:
+- "fields" (up to ${WidgetField.MAX_FIELDS}): {"id":"odo","label":"Odometer","type":"number|date|text","initial":"0","unit":"km","history":true}. (history=true on number fields keeps the previous reading and date). References: {field:id}, {field:id.date}, {field:id.prev}, {field:id.prev_date}, {field:id.delta}, {field:id.rate} (daily rate), and {fields:configured}.
+- "calc" (up to ${WidgetCalc.MAX_CALCS}, evaluated in order; cannot reference later calcs): [{"id":"rate","expr":"if({field:odo.rate}>0,{field:odo.rate},0)"}]. Operators: + - * / ( ) = != < <= > >= and or not. Functions: min/max/clamp/abs/round/floor/ceil/if/today()/days_to/days_between/add_days/add_months/add_years. Reference: {calc:id}.
+- "items" (up to ${WidgetRankedItem.MAX_ITEMS}, sorted ascending by score — smallest first): [{"id":"oil","label":"Oil change","score":"min({calc:oil_days},if({calc:rate}>0,{calc:oil_km}/{calc:rate},9999))","subtitle":"{calc:oil_days}d · {calc:oil_km}km","progress":"clamp((1-min({calc:oil_days}/180,{calc:oil_km}/5000))*100,0,100)","status":"if({calc:oil_days}<=7 or {calc:oil_km}<=200,'red',if({calc:oil_days}<=30 or {calc:oil_km}<=1000,'yellow','green'))"}]. References: {item:0.label|subtitle|progress|status|color|score} (color maps green=#22C55E, yellow=#F59E0B, red=#EF4444), and {items:count|red|yellow|green|all_green}. Use show_if "{items:all_green}=1" for a single summary line when everything is green, and "{items:all_green}=0" for the item list.
+- Dynamic colors: color and bg accept "{item:0.color}" or "{calc:...}".
+- Input screen button: {"label":"Edit","action":"edit"} (opens all fields) or {"label":"+ Odo","action":"edit","field":"odo"} (quick entry for one field). Tapping the background of a fields-only widget opens the input screen automatically.
 
 ══ Interaction ══
 "vars": [{"id":"water","initial":0,"min":0,"max":8,"daily":true,"wrap":false}] local saved variables: {var:water} is the value and {var:water|pct} its percentage. For pages use a variable with wrap and show_if.
 "buttons" (up to ${AgentWidgetFormat.MAX_BUTTONS}) with one action each, and every button must be placed in design through tap:
-{"label":"+","action":"add","var":"water","value":1} · {"action":"set","var":..,"value":..} · {"action":"toggle","var":..} · {"action":"refresh"} · {"action":"open_url","url":"https://..."} · {"action":"open_app","app":"com.whatsapp"} · {"action":"command","command":"a command for the phone agent"} (opens LocalSkydive with the command typed in; the user taps Run). (label is required for all)
+{"label":"+","action":"add","var":"water","value":1} · {"action":"set","var":..,"value":..} · {"action":"toggle","var":..} · {"action":"edit"} · {"action":"edit","field":"odo"} · {"action":"refresh"} · {"action":"open_url","url":"https://..."} · {"action":"open_app","app":"com.whatsapp"} · {"action":"command","command":"a command for the phone agent"} (opens LocalSkydive with the command typed in; the user taps Run). (label is required for all)
 Add the buttons and interaction that really help the idea; use command only if the user asks for something to be carried out.
 
 Example of the design level (do not copy it, invent what suits the request):
@@ -141,6 +149,8 @@ object AgentWidgetPolicy {
         parts.add("title “${AgentWidgetFormat.clip(resolveStaticTitle(spec), 30)}”")
         parts.add("${spec.lines.size} lines")
         if (spec.data.isNotEmpty()) parts.add("${spec.data.size} live sources")
+        if (spec.fields.isNotEmpty()) parts.add("${spec.fields.size} manual fields")
+        if (spec.items.isNotEmpty()) parts.add("${spec.items.size} ranked items")
         if (spec.nextEvent != null) parts.add("next-event countdown")
         spec.bigNumber?.let { parts.add("big number (${it.source.id})") }
         spec.progress?.let { parts.add("progress bar (${it.source.id})") }
@@ -186,10 +196,12 @@ object AgentWidgetDesigner {
         for (b in spec.buttons) {
             if (b.action == WidgetButton.OPEN_APP && !canOpen(b.target)) add("button “${b.label}”: the app ${b.target} is not installed — remove it or use open_url")
         }
-        val snapshot = WidgetDataSnapshot(
+        val rawSnapshot = WidgetDataSnapshot(
             web = web.values, batteryPercent = 100, notificationCount = 88, today = LocalDate.now(),
-            varDefs = spec.vars, vars = spec.vars.associate { it.id to it.initial }
+            varDefs = spec.vars, vars = spec.vars.associate { it.id to it.initial },
+            fieldsConfigured = spec.fields.isNotEmpty()
         )
+        val snapshot = WidgetFormulaEvaluator.evaluate(spec, rawSnapshot)
         for ((where, text) in AgentWidgetSchema.templates(spec) + AgentWidgetSchema.designTemplates(spec)) {
             WidgetTemplate.missing(text, snapshot)
                 .filter { it.substringBefore(':') !in web.errors }

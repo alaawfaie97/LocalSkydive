@@ -121,6 +121,8 @@ sealed class VlmAction {
         val apps: List<String> = emptyList(),
         val reason: String = ""
     ) : VlmAction()
+    /** Short wait followed by a fresh screenshot (loading, animation, or another player's turn). */
+    data class Wait(val seconds: Int, val reason: String = "") : VlmAction()
     data class Reflect(val reason: String = "") : VlmAction()
     // Thinking Brain v3 — Level 2
     data class ReadArtifact(
@@ -1233,6 +1235,7 @@ GUI Actions (screenshot has red badges [0],[1],[2]... over clickable icons/butto
 - {"action":"point_to_element","index":12,"duration_ms":4000,"reason":"..."} (POINTS ONLY — draws an animated pointer + glowing halo + label on element [i] without tapping; use for "where is...?" / "show me..." questions. Prefer red-badge "index"; fallback "query":"visible text".)
 - {"action":"draft_email","subject":"...","body":"...","reason":"..."} (composes a plain-text email DRAFT in a floating card with Copy and Open in mail app via mailto: with an EMPTY recipient — never sends automatically. subject <=96 chars, body <=1200 chars, NO To/Cc/Bcc/Subject header lines.)
 - {"action":"back","reason":"..."} or {"action":"home","reason":"..."}$profileOpenLine
+- {"action":"wait","seconds":2,"reason":"..."} (1..5s, then a fresh screenshot — only for loading, animation, or another player's turn)
 Finish:
 - {"action":"answer","text":"reply in user's language","anchor":12} (optional "anchor" = SoM index of the on-screen element the answer refers to so the floating card avoids covering it) or {"action":"done","text":"short summary in user's language"}
 Rules:
@@ -1280,7 +1283,7 @@ Rules:
                 appendLine("Last action result: $lastActionFeedback")
             }
             if (zoomNotice.isNotBlank()) {
-                appendLine("ZOOM IMAGE NOTICE: $zoomNotice")
+                appendLine(CanvasScreenPolicy.promptLine(zoomNotice))
             }
             if (stepSummaryBlock.isNotBlank()) {
                 appendLine(stepSummaryBlock)
@@ -2393,6 +2396,17 @@ Never output coordinates or element indexes. Never claim an action was done. Nev
                     }
                     if (name.isBlank() || content.isBlank()) VlmAction.Error("save_skill requires name and content")
                     else VlmAction.SaveSkill(name = name, description = description, content = content, apps = apps.filter { it.isNotBlank() }.distinct().take(8), reason = reason)
+                }
+                "wait", "sleep" -> {
+                    val seconds = when {
+                        obj.has("seconds") -> obj.optDouble("seconds", 2.0)
+                        obj.has("duration_ms") -> obj.optDouble("duration_ms", 2000.0) / 1000.0
+                        else -> 2.0
+                    }
+                    VlmAction.Wait(
+                        seconds = if (seconds.isNaN()) 2 else Math.ceil(seconds).toInt().coerceIn(1, 5),
+                        reason = obj.optString("reason", "")
+                    )
                 }
                 "reflect", "self_reflect", "self_reflection", "rethink", "critique" ->
                     VlmAction.Reflect(obj.optString("reason", ""))

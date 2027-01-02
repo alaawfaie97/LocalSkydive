@@ -155,12 +155,13 @@ data class WidgetButton(
         const val ADD = "add"
         const val SET = "set"
         const val TOGGLE = "toggle"
+        const val EDIT = "edit"
         const val MAX_COMMAND_CHARS = 300
         val PACKAGE_REGEX = Regex("""^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$""")
 
         val TARGET_KEYS = mapOf(
             COMMAND to "command", REFRESH to "", OPEN_URL to "url", OPEN_APP to "app",
-            ADD to "var", SET to "var", TOGGLE to "var"
+            ADD to "var", SET to "var", TOGGLE to "var", EDIT to "field"
         )
     }
 
@@ -169,6 +170,7 @@ data class WidgetButton(
         REFRESH -> "Refreshes"
         OPEN_URL -> "Opens $target"
         OPEN_APP -> "Opens the app $target"
+        EDIT -> if (target.isEmpty()) "Opens the input screen" else "Updates “$target”"
         else -> "Changes “$target”"
     }
 }
@@ -184,6 +186,9 @@ data class AgentWidgetSpec(
     val nextEvent: WidgetNextEvent? = null,
     val style: WidgetStyle? = null,
     val vars: List<WidgetVar> = emptyList(),
+    val fields: List<WidgetField> = emptyList(),
+    val calc: List<WidgetCalc> = emptyList(),
+    val items: List<WidgetRankedItem> = emptyList(),
     val design: String = "",
     val compact: String = ""
 )
@@ -201,7 +206,10 @@ sealed class WidgetSpecResult {
 
 object AgentWidgetSchema {
     private const val MAX_ERRORS = 8
-    private val ROOT_KEYS = setOf("v", "title", "lines", "big_number", "progress", "buttons", "data", "next_event", "style", "vars", "design", "compact")
+    private val ROOT_KEYS = setOf(
+        "v", "title", "lines", "big_number", "progress", "buttons", "data", "next_event", "style", "vars",
+        "fields", "calc", "items", "design", "compact"
+    )
 
     fun extractJsonObject(raw: String?): String {
         var text = raw?.replace("\uFEFF", "")?.trim().orEmpty()
@@ -322,6 +330,9 @@ object AgentWidgetSchema {
         val nextEvent = parseNextEvent(root, errors)
         val style = parseStyle(root, errors)
         val vars = parseVars(root, errors)
+        val fields = parseFields(root, errors)
+        val calc = parseCalc(root, errors)
+        val items = parseItems(root, errors)
         val design = parseDesign(root, "design", errors)
         val compact = parseDesign(root, "compact", errors)
 
@@ -336,21 +347,54 @@ object AgentWidgetSchema {
             nextEvent = nextEvent,
             style = style,
             vars = vars,
+            fields = fields,
+            calc = calc,
+            items = items,
             design = design,
             compact = compact
         )
         if (errors.isEmpty()) {
-            val ids = data.map { it.id }.toSet() + vars.map { "var:${it.id}" }
-            for ((where, text) in templates(spec)) {
-                WidgetTemplate.errors(text, ids).forEach { addErr(errors, "$where: $it") }
+            val baseIds = data.map { it.id }.toSet() + vars.map { "var:${it.id}" } + fields.map { "field:${it.id}" }
+            val seenCalcs = HashSet<String>()
+            for ((i, c) in calc.withIndex()) {
+                val allowedForCalc = baseIds + seenCalcs
+                for (tok in WidgetExpr.tokenRefs(c.expr)) {
+                    WidgetTemplate.tokenError(tok, allowedForCalc, itemCount = 0)
+                        ?.let { addErr(errors, "calc[$i]: $it") }
+                }
+                seenCalcs.add("calc:${c.id}")
             }
-            buttons.forEachIndexed { i, b ->
-                if (WidgetButton.TARGET_KEYS[b.action] == "var" && "var:${b.target}" !in ids) {
-                    addErr(errors, "buttons[$i].var: “${b.target}” is not defined in vars")
+            val allIds = baseIds + calc.map { "calc:${it.id}" }
+            for ((i, item) in items.withIndex()) {
+                for (tok in WidgetExpr.tokenRefs(item.score)) {
+                    WidgetTemplate.tokenError(tok, allIds, itemCount = 0)?.let { addErr(errors, "items[$i].score: $it") }
+                }
+                WidgetTemplate.errors(item.subtitle, allIds, itemCount = 0).forEach { addErr(errors, "items[$i].subtitle: $it") }
+                for (tok in WidgetExpr.tokenRefs(item.progress)) {
+                    WidgetTemplate.tokenError(tok, allIds, itemCount = 0)?.let { addErr(errors, "items[$i].progress: $it") }
+                }
+                if (item.status.isNotEmpty() && !WidgetFormulaEvaluator.isStaticStatus(item.status)) {
+                    for (tok in WidgetExpr.tokenRefs(item.status)) {
+                        WidgetTemplate.tokenError(tok, allIds, itemCount = 0)?.let { addErr(errors, "items[$i].status: $it") }
+                    }
                 }
             }
-            checkDesign(spec, "design", design, ids, errors)
-            checkDesign(spec, "compact", compact, ids, errors)
+            for ((where, text) in templates(spec)) {
+                WidgetTemplate.errors(text, allIds, itemCount = items.size).forEach { addErr(errors, "$where: $it") }
+            }
+            buttons.forEachIndexed { i, b ->
+                when (b.action) {
+                    WidgetButton.ADD, WidgetButton.SET, WidgetButton.TOGGLE ->
+                        if ("var:${b.target}" !in baseIds) addErr(errors, "buttons[$i].var: “${b.target}” is not defined in vars")
+                    WidgetButton.EDIT -> when {
+                        fields.isEmpty() -> addErr(errors, "buttons[$i]: action=edit requires fields")
+                        b.target.isNotEmpty() && "field:${b.target}" !in baseIds ->
+                            addErr(errors, "buttons[$i].field: “${b.target}” is not defined in fields")
+                    }
+                }
+            }
+            checkDesign(spec, "design", design, allIds, errors)
+            checkDesign(spec, "compact", compact, allIds, errors)
         }
         if (errors.isNotEmpty()) return WidgetSpecResult.Invalid(errors.toList())
         return WidgetSpecResult.Ok(spec)
@@ -413,6 +457,128 @@ object AgentWidgetSchema {
         return out
     }
 
+    private fun parseFields(root: JSONObject, errors: MutableList<String>): List<WidgetField> {
+        if (!root.has("fields") || root.isNull("fields")) return emptyList()
+        val arr = root.opt("fields") as? JSONArray
+        if (arr == null || arr.length() > WidgetField.MAX_FIELDS) {
+            addErr(errors, "fields must be an array of fields (up to ${WidgetField.MAX_FIELDS})")
+            return emptyList()
+        }
+        val out = ArrayList<WidgetField>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i)
+            val where = "fields[$i]"
+            if (o == null) {
+                addErr(errors, "$where must be an object")
+                continue
+            }
+            checkKeys(o, setOf("id", "label", "type", "initial", "unit", "history"), where, errors)
+            val id = str(o, "id")
+            if (!WidgetDataSource.ID_REGEX.matches(id) || out.any { it.id == id }) {
+                addErr(errors, "$where.id is invalid or duplicated")
+            }
+            val label = str(o, "label")
+            if (label.isEmpty() || label.length > WidgetField.MAX_LABEL_CHARS) {
+                addErr(errors, "$where.label is required (up to ${WidgetField.MAX_LABEL_CHARS} characters)")
+            }
+            val type = str(o, "type").ifEmpty { WidgetField.TYPE_NUMBER }.lowercase()
+            if (type !in WidgetField.TYPES) {
+                addErr(errors, "$where.type: ${WidgetField.TYPES.joinToString(" or ")}")
+            }
+            val rawInit = o.opt("initial")?.takeIf { it != JSONObject.NULL }?.toString()?.trim().orEmpty()
+            if (rawInit.length > WidgetField.MAX_VALUE_CHARS) {
+                addErr(errors, "$where.initial is longer than ${WidgetField.MAX_VALUE_CHARS} characters")
+            } else if (rawInit.isNotEmpty()) {
+                when (type) {
+                    WidgetField.TYPE_DATE -> if (!rawInit.equals("today", ignoreCase = true) && AgentWidgetFormat.parseDate(rawInit) == null) {
+                        addErr(errors, "$where.initial: YYYY-MM-DD or today")
+                    }
+                    WidgetField.TYPE_NUMBER -> if (AgentWidgetFormat.latinDigits(rawInit).toDoubleOrNull()?.isFinite() != true) {
+                        addErr(errors, "$where.initial is not a valid number")
+                    }
+                }
+            }
+            val unit = str(o, "unit")
+            if (unit.length > WidgetField.MAX_UNIT_CHARS) {
+                addErr(errors, "$where.unit is longer than ${WidgetField.MAX_UNIT_CHARS} characters")
+            }
+            val history = o.optBoolean("history", false)
+            if (history && type != WidgetField.TYPE_NUMBER) {
+                addErr(errors, "$where.history is only supported for number fields")
+            }
+            out.add(WidgetField(id, label, type, rawInit, unit, history))
+        }
+        return out
+    }
+
+    private fun parseCalc(root: JSONObject, errors: MutableList<String>): List<WidgetCalc> {
+        if (!root.has("calc") || root.isNull("calc")) return emptyList()
+        val arr = root.opt("calc") as? JSONArray
+        if (arr == null || arr.length() > WidgetCalc.MAX_CALCS) {
+            addErr(errors, "calc must be an array of calculations (up to ${WidgetCalc.MAX_CALCS})")
+            return emptyList()
+        }
+        val out = ArrayList<WidgetCalc>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i)
+            val where = "calc[$i]"
+            if (o == null) {
+                addErr(errors, "$where must be an object {\"id\",\"expr\"}")
+                continue
+            }
+            checkKeys(o, setOf("id", "expr"), where, errors)
+            val id = str(o, "id")
+            if (!WidgetDataSource.ID_REGEX.matches(id) || out.any { it.id == id }) {
+                addErr(errors, "$where.id is invalid or duplicated")
+            }
+            val expr = o.opt("expr")?.let { it as? String }?.trim().orEmpty()
+            WidgetExpr.validate(expr)?.let { addErr(errors, "$where.expr: $it") }
+            out.add(WidgetCalc(id, expr))
+        }
+        return out
+    }
+
+    private fun parseItems(root: JSONObject, errors: MutableList<String>): List<WidgetRankedItem> {
+        if (!root.has("items") || root.isNull("items")) return emptyList()
+        val arr = root.opt("items") as? JSONArray
+        if (arr == null || arr.length() > WidgetRankedItem.MAX_ITEMS) {
+            addErr(errors, "items must be an array of items (up to ${WidgetRankedItem.MAX_ITEMS})")
+            return emptyList()
+        }
+        val out = ArrayList<WidgetRankedItem>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i)
+            val where = "items[$i]"
+            if (o == null) {
+                addErr(errors, "$where must be an object {\"id\",\"label\",\"score\"}")
+                continue
+            }
+            checkKeys(o, setOf("id", "label", "score", "subtitle", "progress", "status"), where, errors)
+            val id = str(o, "id")
+            if (!WidgetDataSource.ID_REGEX.matches(id) || out.any { it.id == id }) {
+                addErr(errors, "$where.id is invalid or duplicated")
+            }
+            val label = str(o, "label")
+            if (label.isEmpty() || label.length > WidgetRankedItem.MAX_LABEL_CHARS) {
+                addErr(errors, "$where.label is required (up to ${WidgetRankedItem.MAX_LABEL_CHARS} characters)")
+            }
+            val score = o.opt("score")?.takeIf { it != JSONObject.NULL }?.toString()?.trim().orEmpty()
+            WidgetExpr.validate(score)?.let { addErr(errors, "$where.score: $it") }
+            val subtitle = str(o, "subtitle")
+            if (subtitle.length > WidgetTemplate.MAX_TEMPLATE_CHARS) {
+                addErr(errors, "$where.subtitle is too long")
+            }
+            val progress = o.opt("progress")?.takeIf { it != JSONObject.NULL }?.toString()?.trim().orEmpty()
+            if (progress.isNotEmpty()) WidgetExpr.validate(progress)?.let { addErr(errors, "$where.progress: $it") }
+            val status = o.opt("status")?.takeIf { it != JSONObject.NULL }?.toString()?.trim().orEmpty()
+            if (status.isNotEmpty() && !WidgetFormulaEvaluator.isStaticStatus(status)) {
+                WidgetExpr.validate(status)?.let { addErr(errors, "$where.status: $it") }
+            }
+            out.add(WidgetRankedItem(id, label, score, subtitle, progress, status))
+        }
+        return out
+    }
+
     private fun parseDesign(root: JSONObject, key: String, errors: MutableList<String>): String {
         if (!root.has(key) || root.isNull(key)) return ""
         val o = root.optJSONObject(key)
@@ -430,9 +596,22 @@ object AgentWidgetSchema {
         val root = WidgetDesignParser.parseStored(json) ?: return
         val tapped = HashSet<Int>()
         root.walk(name) { where, n ->
-            for (t in listOf(n.text, n.value, n.showIf)) {
-                WidgetTemplate.errors(t, ids, derived = true).forEach { addErr(errors, "$where: $it") }
+            for (t in listOf(n.text, n.value, n.colorExpr, n.bgExpr)) {
+                WidgetTemplate.errors(t, ids, derived = true, itemCount = spec.items.size).forEach { addErr(errors, "$where: $it") }
                 if (spec.nextEvent == null && t.contains("{next_")) addErr(errors, "$where: {next_…} needs next_event")
+            }
+            if (n.showIf.isNotEmpty()) {
+                val refs = WidgetExpr.tokenRefs(n.showIf)
+                if (refs.isNotEmpty()) {
+                    refs.forEach { tok ->
+                        WidgetTemplate.tokenError(tok, ids, derived = true, itemCount = spec.items.size)
+                            ?.let { addErr(errors, "$where.show_if: $it") }
+                        if (spec.nextEvent == null && tok.startsWith("next_")) addErr(errors, "$where.show_if: {next_…} needs next_event")
+                    }
+                } else {
+                    WidgetTemplate.errors(n.showIf, ids, derived = true, itemCount = spec.items.size)
+                        .forEach { addErr(errors, "$where.show_if: $it") }
+                }
             }
             if (n.type == "countdown" && spec.nextEvent == null) addErr(errors, "$where: countdown needs next_event")
             if (n.tap >= 0) {
@@ -463,13 +642,15 @@ object AgentWidgetSchema {
             WidgetDesignParser.parseStored(json)?.walk(name) { where, n ->
                 if (n.text.isNotEmpty()) add(where to n.text)
                 if (n.value.isNotEmpty() && n.type != "chart") add(where to n.value)
+                if (n.colorExpr.isNotEmpty()) add(where to n.colorExpr)
+                if (n.bgExpr.isNotEmpty()) add(where to n.bgExpr)
             }
         }
     }
 
     fun unsupportedReason(raw: String?): String? = try {
         JSONObject(extractJsonObject(raw)).opt("unsupported")
-            .let { it as? String }?.let { AgentWidgetFormat.clip(it, 160) }?.ifEmpty { null }
+            .let { it as? String }?.let { AgentWidgetFormat.clip(it, 400) }?.ifEmpty { null }
     } catch (_: Throwable) {
         null
     }
@@ -824,7 +1005,8 @@ object AgentWidgetSchema {
             spec.buttons.forEach { b ->
                 val o = JSONObject().put("label", b.label)
                 o.put("action", b.action)
-                WidgetButton.TARGET_KEYS[b.action]?.takeIf { it.isNotEmpty() }?.let { o.put(it, b.target) }
+                WidgetButton.TARGET_KEYS[b.action]?.takeIf { it.isNotEmpty() && (b.action != WidgetButton.EDIT || b.target.isNotEmpty()) }
+                    ?.let { o.put(it, b.target) }
                 if (b.action == WidgetButton.ADD || b.action == WidgetButton.SET) o.put("value", b.value)
                 arr.put(o)
             }
@@ -861,6 +1043,33 @@ object AgentWidgetSchema {
             }
             root.put("vars", arr)
         }
+        if (spec.fields.isNotEmpty()) {
+            val arr = JSONArray()
+            spec.fields.forEach { f ->
+                val o = JSONObject().put("id", f.id).put("label", f.label).put("type", f.type)
+                if (f.initial.isNotEmpty()) o.put("initial", f.initial)
+                if (f.unit.isNotEmpty()) o.put("unit", f.unit)
+                if (f.history) o.put("history", true)
+                arr.put(o)
+            }
+            root.put("fields", arr)
+        }
+        if (spec.calc.isNotEmpty()) {
+            val arr = JSONArray()
+            spec.calc.forEach { c -> arr.put(JSONObject().put("id", c.id).put("expr", c.expr)) }
+            root.put("calc", arr)
+        }
+        if (spec.items.isNotEmpty()) {
+            val arr = JSONArray()
+            spec.items.forEach { item ->
+                val o = JSONObject().put("id", item.id).put("label", item.label).put("score", item.score)
+                if (item.subtitle.isNotEmpty()) o.put("subtitle", item.subtitle)
+                if (item.progress.isNotEmpty()) o.put("progress", item.progress)
+                if (item.status.isNotEmpty()) o.put("status", item.status)
+                arr.put(o)
+            }
+            root.put("items", arr)
+        }
         if (spec.design.isNotEmpty()) root.put("design", JSONObject(spec.design))
         if (spec.compact.isNotEmpty()) root.put("compact", JSONObject(spec.compact))
         return root
@@ -890,6 +1099,10 @@ data class WidgetDataSnapshot(
     val now: ZonedDateTime = ZonedDateTime.now(),
     val varDefs: List<WidgetVar> = emptyList(),
     val vars: Map<String, Int> = emptyMap(),
+    val fields: Map<String, WidgetFieldEntry> = emptyMap(),
+    val fieldsConfigured: Boolean = false,
+    val calcs: Map<String, String> = emptyMap(),
+    val rankedItems: List<ResolvedRankedItem> = emptyList(),
     val extra: Map<String, String> = emptyMap()
 )
 
@@ -908,12 +1121,13 @@ data class ResolvedWidget(
 
 object AgentWidgetResolver {
     fun resolve(spec: AgentWidgetSpec, snapshot: WidgetDataSnapshot): ResolvedWidget {
-        val title = AgentWidgetFormat.clip(resolveText(spec.title, snapshot), AgentWidgetFormat.MAX_RESOLVED_TITLE_CHARS)
+        val s = WidgetFormulaEvaluator.evaluate(spec, snapshot)
+        val title = AgentWidgetFormat.clip(resolveText(spec.title, s), AgentWidgetFormat.MAX_RESOLVED_TITLE_CHARS)
         val lines = spec.lines.take(AgentWidgetFormat.MAX_LINES).map {
-            AgentWidgetFormat.clip(resolveText(it, snapshot), AgentWidgetFormat.MAX_RESOLVED_LINE_CHARS)
+            AgentWidgetFormat.clip(resolveText(it, s), AgentWidgetFormat.MAX_RESOLVED_LINE_CHARS)
         }
-        val big = spec.bigNumber?.let { resolveBigNumber(it, snapshot) }
-        val progress = spec.progress?.let { resolveProgress(it, snapshot) }
+        val big = spec.bigNumber?.let { resolveBigNumber(it, s) }
+        val progress = spec.progress?.let { resolveProgress(it, s) }
         val buttons = spec.buttons.take(AgentWidgetFormat.MAX_BUTTONS).map { ResolvedWidgetButton(it.label) }
         return ResolvedWidget(
             title = title.ifBlank { "—" },
@@ -921,9 +1135,9 @@ object AgentWidgetResolver {
             bigNumber = big,
             progressPercent = progress,
             buttons = buttons,
-            event = resolveEvent(spec, snapshot),
+            event = resolveEvent(spec, s),
             style = spec.style,
-            updatedLabel = updatedLabel(snapshot)
+            updatedLabel = updatedLabel(s)
         )
     }
 

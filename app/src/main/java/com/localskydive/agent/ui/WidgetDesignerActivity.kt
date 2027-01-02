@@ -47,12 +47,16 @@ class WidgetDesignerActivity : AppCompatActivity() {
     private lateinit var previewContainer: LinearLayout
     private lateinit var txtPreviewButtons: TextView
     private lateinit var btnAddHome: Button
+    private lateinit var btnEditFields: Button
     private lateinit var btnRefresh: Button
     private lateinit var txtHomeStatus: TextView
 
     private var calendarAnswer: CompletableDeferred<Boolean>? = null
     private val calendarPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         calendarAnswer?.complete(granted)
+    }
+    private val editFieldsLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+        if (res.resultCode == RESULT_OK) loadStoredAndSnapshot()
     }
     private var generating: Boolean = false
     private var designs: List<WidgetDesign> = emptyList()
@@ -87,6 +91,7 @@ class WidgetDesignerActivity : AppCompatActivity() {
         previewContainer = findViewById(R.id.widgetPreviewContainer)
         txtPreviewButtons = findViewById(R.id.txtWidgetPreviewButtons)
         btnAddHome = findViewById(R.id.btnWidgetAddHome)
+        btnEditFields = findViewById(R.id.btnWidgetEditFields)
         btnRefresh = findViewById(R.id.btnWidgetRefresh)
         txtHomeStatus = findViewById(R.id.txtWidgetHomeStatus)
     }
@@ -104,6 +109,7 @@ class WidgetDesignerActivity : AppCompatActivity() {
         btnGenerate.setOnClickListener { startGenerate() }
         btnRefresh.setOnClickListener { refreshAll() }
         btnAddHome.setOnClickListener { addToHome() }
+        btnEditFields.setOnClickListener { openFieldEditor() }
         refreshDescriptionCount()
     }
 
@@ -228,6 +234,7 @@ class WidgetDesignerActivity : AppCompatActivity() {
     }
 
     private fun renderSpec(spec: AgentWidgetSpec) {
+        btnEditFields.visibility = if (spec.fields.isNotEmpty()) android.view.View.VISIBLE else android.view.View.GONE
         previewContainer.removeAllViews()
         val metrics = resources.displayMetrics
         val full = (metrics.widthPixels / metrics.density - 56f).coerceIn(220f, 420f)
@@ -246,6 +253,7 @@ class WidgetDesignerActivity : AppCompatActivity() {
     }
 
     private fun renderError(message: String) {
+        btnEditFields.visibility = android.view.View.GONE
         previewContainer.removeAllViews()
         addPreview(previewContainer, 300f, 130f) { AgentWidgetViews.buildError(applicationContext, message, interactive = false) }
         txtPreviewButtons.text = "Buttons: —"
@@ -365,6 +373,14 @@ class WidgetDesignerActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    private fun openFieldEditor() {
+        val design = designs.firstOrNull { it.id == selectedId } ?: return
+        if (design.spec.fields.isEmpty()) return
+        val intent = android.content.Intent(this, WidgetInputActivity::class.java)
+            .putExtra(WidgetInputActivity.EXTRA_DESIGN_ID, design.id)
+        editFieldsLauncher.launch(intent)
     }
 
     private fun refreshAll() {

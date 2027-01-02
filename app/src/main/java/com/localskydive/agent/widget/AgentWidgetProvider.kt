@@ -228,7 +228,16 @@ object AgentWidgetRuntime {
         val at = ticks.values.minOrNull() ?: return cancelTick(appCtx)
         val am = appCtx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
         val exact = android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S || am.canScheduleExactAlarms()
-        if (exact) am.setExact(AlarmManager.RTC, at, tickIntent(appCtx)) else am.set(AlarmManager.RTC, at, tickIntent(appCtx))
+        val pi = tickIntent(appCtx)
+        if (exact) {
+            try {
+                am.setExact(AlarmManager.RTC, at, pi)
+            } catch (_: SecurityException) {
+                am.set(AlarmManager.RTC, at, pi)
+            }
+        } else {
+            am.set(AlarmManager.RTC, at, pi)
+        }
     }
 
     fun forget(appCtx: Context, ids: IntArray) {

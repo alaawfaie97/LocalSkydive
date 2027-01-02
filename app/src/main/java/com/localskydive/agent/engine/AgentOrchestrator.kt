@@ -18,6 +18,7 @@ import android.view.ViewConfiguration
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import com.localskydive.agent.accessibility.ListCollectStopReason
+import com.localskydive.agent.accessibility.SecondaryUiTreeMerger
 import com.localskydive.agent.accessibility.SkydiveAccessibilityService
 import com.localskydive.agent.accessibility.ScreenSnapshot
 import com.localskydive.agent.accessibility.StateSummary
@@ -908,9 +909,17 @@ object AgentOrchestrator {
                         snapshot = retrySnap
                     }
                 }
+                snapshot = enrichWithSecondaryUiTree(prefs, snapshot, vdActive)
                 val treeMs = System.currentTimeMillis() - tTree
                 val snapView = snapshotToVerifierView(snapshot)
-                val screenFp = ScreenVerifier.fingerprint(snapView)
+                val baseFp = ScreenVerifier.fingerprint(snapView)
+                val canvasScreen = isCanvasForRun(appCtx, loopState, snapView)
+                loopState.canvasScreen = canvasScreen
+                if (!canvasScreen) {
+                    loopState.pendingCanvasAction = null
+                    loopState.blindCanvasSteps = 0
+                }
+                var screenFp = if (canvasScreen) CanvasScreenPolicy.fingerprint(baseFp, loopState.canvasEpoch) else baseFp
 
                 // Remember the last foreign app we were in (target app of the learned playbook)
                 if (snapshot.packageName.isNotBlank() && snapshot.packageName != appCtx.packageName) {
@@ -993,7 +1002,7 @@ object AgentOrchestrator {
                 // stagnantSteps nor wipes prior real stagnation.
                 if (loopState.skipStagnationOnce) {
                     loopState.skipStagnationOnce = false
-                } else if (screenFp == lastScreenHash && !skipNextScreenshot && loopState.pendingZoomRegion == null) {
+                } else if (screenFp == lastScreenHash && (!skipNextScreenshot || canvasScreen) && loopState.pendingZoomRegion == null) {
                     stagnantSteps++
                 } else {
                     stagnantSteps = 0
@@ -1081,9 +1090,23 @@ object AgentOrchestrator {
                 var screenshotB64: String? = null
                 var shotInfo = "Vision OFF"
                 var zoomNoticeForPrompt = ""
+                var canvasThumb: PixelVerifier.Thumb? = null
                 val activeZoom = loopState.pendingZoomRegion
                 loopState.pendingZoomRegion = null
-                if ((sendVision || turboEnabled) && !skipNextScreenshot) {
+                // Game/canvas screens can only be read from their image; never skip after a tool reply.
+                val wasToolFollowUp = skipNextScreenshot && !canvasScreen
+                val traceOn = RunTrace.isActive()
+                val nativeSink: ((Bitmap) -> Unit)? = if (traceOn || canvasScreen) {
+                    { bmp ->
+                        if (traceOn) RunTrace.offerNativeFrame(bmp)
+                        if (canvasScreen) canvasThumb = canvasThumbOf(bmp)
+                    }
+                } else null
+                val frameReq = SkydiveAccessibilityService.FrameRequest(
+                    reuseWithinMs = STEP_FRAME_REUSE_MS,
+                    keepForReuse = turboEnabled && !canvasScreen
+                )
+                if ((sendVision || turboEnabled) && !wasToolFollowUp) {
                     val tShot = System.currentTimeMillis()
                     val shotSpec = ScreenVerifier.recommendedScreenshotSpec(
                         isExternal = isExt,
@@ -1105,7 +1128,9 @@ object AgentOrchestrator {
                                 bottomNorm = activeZoom[3],
                                 maxWidth = shotSpec.maxWidth,
                                 jpegQuality = shotSpec.jpegQuality,
-                                somSnapshot = snapshot
+                                somSnapshot = snapshot,
+                                nativeFrameSink = nativeSink,
+                                frame = frameReq
                             )
                         } else if (vdActive && VirtualDisplayController.isActive()) {
                             VirtualDisplayController.captureScreenshotBase64(
@@ -1114,13 +1139,12 @@ object AgentOrchestrator {
                                 somSnapshot = snapshot
                             )
                         } else {
-                            val traceOn = RunTrace.isActive()
-                            val nativeSink: ((Bitmap) -> Unit)? = if (traceOn) { bmp -> RunTrace.offerNativeFrame(bmp) } else null
                             service.captureScreenshotBase64(
                                 maxWidth = shotSpec.maxWidth,
                                 jpegQuality = shotSpec.jpegQuality,
                                 somSnapshot = snapshot,
-                                nativeFrameSink = nativeSink
+                                nativeFrameSink = nativeSink,
+                                frame = frameReq
                             )
                         }
                     } finally {
@@ -1129,25 +1153,35 @@ object AgentOrchestrator {
                     val shotMs = System.currentTimeMillis() - tShot
                     val shotKb = if (screenshotB64 != null) (screenshotB64.length * 3 / 4) / 1024 else 0
                     shotInfo = "${if (vdActive) "VD-" else ""}${shotSpec.reason}: ${shotSpec.maxWidth}px/q${shotSpec.jpegQuality} ${shotMs}ms (${shotKb}KB)"
-                } else if (skipNextScreenshot) {
+                    if (screenshotB64 == null) {
+                        val reason = if (vdActive) "" else service.lastScreenshotFailure
+                        shotInfo += " ⚠️ no image: ${reason.ifBlank { "unknown" }}"
+                        if (sendVision) zoomNoticeForPrompt = CanvasScreenPolicy.noImageNotice(reason)
+                    }
+                } else if (wasToolFollowUp) {
                     shotInfo = "Skipped (Tool Reply Fast Turn)"
+                }
+                if (canvasScreen && !sendVision) {
+                    zoomNoticeForPrompt = CanvasScreenPolicy.noImageNotice("vision is OFF in the app settings; a game cannot be played without it — tell the user")
                 }
                 // Snapshot windowGeneration AFTER screenshot capture & overlay restore so our own
                 // capture step never falsely trips the pre-action window-switch guard.
                 var preThinkWinGen = service.windowGeneration
-                if (zoomNoticeForPrompt.isBlank() && prefs.adaptiveZoomEnabled && sendVision && isExt && !skipNextScreenshot) {
+                if (zoomNoticeForPrompt.isBlank() && prefs.adaptiveZoomEnabled && sendVision && isExt && !wasToolFollowUp) {
                     val crowded = ScreenVerifier.findCrowdedRegion(snapView)
                     if (crowded != null) {
                         zoomNoticeForPrompt = "Tip: ${crowded.reason} at [${(crowded.leftNorm * 1000).toInt()},${(crowded.topNorm * 1000).toInt()}.." +
                             "${(crowded.rightNorm * 1000).toInt()},${(crowded.bottomNorm * 1000).toInt()}]. If icons look ambiguous, call zoom_inspect!"
                     }
                 }
-                val wasToolFollowUp = skipNextScreenshot
+                if (canvasScreen && screenshotB64 != null) {
+                    zoomNoticeForPrompt = CanvasScreenPolicy.joinNotices(CanvasScreenPolicy.canvasNotice(), zoomNoticeForPrompt)
+                }
                 skipNextScreenshot = false
 
                 pushState(
                     isRunning = true,
-                    badge = if (turboEnabled && !wasToolFollowUp && !loopState.lastTapProducedNoChange) "⚡ Decision2 · Step $step" else "$tag · Step $step",
+                    badge = if (turboEnabled && !wasToolFollowUp && !canvasScreen && !loopState.lastTapProducedNoChange) "⚡ Decision2 · Step $step" else "$tag · Step $step",
                     logEntry = "📸 خطوة $step | UI Tree: ${treeMs}ms (${snapshot.elements.size} عنصر · ${snapshot.activeWindowCount} نافذة) | $shotInfo"
                 )
                 if (!vdActive && RunTrace.isActive() && !RunTrace.hasStagedNativeFrame()) {
@@ -1155,19 +1189,78 @@ object AgentOrchestrator {
                 }
                 RunTrace.beginStep(step, snapshot, screenFp, screenshotB64, shotInfo)
 
+                if (canvasScreen && sendVision) {
+                    if (screenshotB64 == null) {
+                        loopState.blindCanvasSteps++
+                        val reason = service.lastScreenshotFailure
+                        pushState(
+                            logEntry = "🙈 [Canvas] No screenshot (${reason.ifBlank { "unknown" }}) — attempt ${loopState.blindCanvasSteps}/${CanvasScreenPolicy.MAX_BLIND_STEPS} without tapping"
+                        )
+                        if (loopState.blindCanvasSteps < CanvasScreenPolicy.MAX_BLIND_STEPS) {
+                            delay(700L)
+                            continue
+                        }
+                        recordRunFailure("Failed to capture game/canvas screen: $reason")
+                        logRunTotals()
+                        finishWithAnswer(
+                            appCtx,
+                            prefs,
+                            badge = "🙈 Screen Not Visible",
+                            answer = CanvasScreenPolicy.blindStopAnswer(reason),
+                            logEntry = "🙈 Stopped after ${loopState.blindCanvasSteps} steps without a screenshot on a canvas screen"
+                        )
+                        return@launch
+                    }
+                    loopState.blindCanvasSteps = 0
+                    val thumbNow = canvasThumb
+                    if (thumbNow != null) {
+                        val before = loopState.canvasThumb?.takeIf { loopState.canvasPackage == snapshot.packageName }
+                        val diff = before?.let { PixelVerifier.compare(it, thumbNow) }
+                        val changed = before == null || CanvasScreenPolicy.visiblyChanged(diff)
+                        if (changed) {
+                            loopState.canvasEpoch++
+                            loopState.canvasThumb = thumbNow
+                            loopState.canvasPackage = snapshot.packageName
+                            screenFp = CanvasScreenPolicy.fingerprint(baseFp, loopState.canvasEpoch)
+                        }
+                        val pending = loopState.pendingCanvasAction
+                        if (pending != null) {
+                            loopState.pendingCanvasAction = null
+                            if (before != null) {
+                                val pct = diff?.percentText() ?: "?"
+                                recordActionOutcome(loopState, pending.beforeFp, pending.kind, pending.targetKey, pending.x, pending.y, producedChange = changed)
+                                if (changed) {
+                                    loopState.lastActionFeedback = "The picture changed ($pct%) after ${pending.desc}. Check the image: the change may also come from other players or animation."
+                                    pushState(logEntry = "🎮 [Canvas] Picture changed ($pct%) after ${pending.desc.take(90)}")
+                                } else {
+                                    loopState.lastTapProducedNoChange = pending.kind == "tap" || pending.kind == "long_press"
+                                    loopState.lastActionFeedback = "⚠️ UNCHANGED picture after ${pending.desc}. Pick a different point from the image, or wait."
+                                    pushState(logEntry = "🎮 [Canvas] Picture unchanged after ${pending.desc.take(90)}")
+                                }
+                            }
+                        }
+                    }
+                }
+
                 val cachedOutcome = tryReplayDecisionCacheIfEligible(
                     appCtx, trimmed, loopState, snapshot, snapView, screenFp,
                     preActionGen, preThinkWinGen, tag,
-                    wasToolFollowUp || inFileExtractionLoop || stepReviewStrict || activeZoom != null,
+                    wasToolFollowUp || canvasScreen || inFileExtractionLoop || stepReviewStrict || activeZoom != null,
                     { t, r -> noteTargetMention(t, r) }, { logRunTotals() }
                 )
-                if (cachedOutcome == true) return@launch
-                if (cachedOutcome == false) continue
+                if (cachedOutcome == true) {
+                    service.releaseSharedFrame()
+                    return@launch
+                }
+                if (cachedOutcome == false) {
+                    service.releaseSharedFrame()
+                    continue
+                }
 
                 val isSelfApp = snapshot.packageName == appCtx.packageName
                 val screenBlocked = blockedByScreen.getOrPut(screenFp) { mutableSetOf() }
                 if (turboEnabled && !wasToolFollowUp && !inFileExtractionLoop && !isSelfApp &&
-                    consecutiveDec2Scrolls == 0 && activeZoom == null && !loopState.lastTapProducedNoChange &&
+                    consecutiveDec2Scrolls == 0 && activeZoom == null && !canvasScreen && !loopState.lastTapProducedNoChange &&
                     !stepReviewStrict
                 ) {
                     val decOut = runTurboDecisionStep(
@@ -1182,10 +1275,13 @@ object AgentOrchestrator {
                         onLogTotals = { logRunTotals() },
                         onMention = { lbl -> noteTargetMention(lbl) }
                     )
+                    service.releaseSharedFrame()
                     totalDecInTok += decOut.decInputTokens
                     if (decOut.scrolled) consecutiveDec2Scrolls++
                     if (decOut.finished) return@launch
                     if (decOut.handledContinue) continue
+                } else {
+                    service.releaseSharedFrame()
                 }
 
                 // Main VLM turn — reset Decision 2 scroll lock & unchanged-tap bypass so Decision 2 can assist on fresh screens
@@ -1287,6 +1383,9 @@ object AgentOrchestrator {
                     continue
                 }
 
+                if (vlmResp.action !is VlmAction.Wait) {
+                    loopState.consecutiveWaits = 0
+                }
                 when (val action = vlmResp.action) {
                     is VlmAction.Answer -> {
                         saveLearnedPlaybookIfSuccessful(action.text)
@@ -1508,6 +1607,21 @@ object AgentOrchestrator {
                         history.add("Tool(save_skill '${action.name}') => $msg")
                         pushState(logEntry = "💾 [$timingStr] save_skill('${action.name}'): ${msg.take(100)}")
                         skipNextScreenshot = true
+                        continue
+                    }
+
+                    is VlmAction.Wait -> {
+                        loopState.consecutiveWaits++
+                        val waits = loopState.consecutiveWaits
+                        pushState(logEntry = "⏱️ [$timingStr] Wait ${action.seconds}s${RunReport.reasonSuffix(action.reason)}")
+                        val until = System.currentTimeMillis() + action.seconds * 1000L
+                        while (System.currentTimeMillis() < until && !SafetyGuard.isCancelled()) delay(200L)
+                        if (waits <= CanvasScreenPolicy.MAX_FREE_WAITS) {
+                            loopState.skipStagnationOnce = true
+                            history.add("wait(${action.seconds}s)")
+                        } else {
+                            history.add("wait(${action.seconds}s) — $waits waits in a row. Act on the image now, or finish and tell the user what is blocking.")
+                        }
                         continue
                     }
 
@@ -2548,8 +2662,86 @@ object AgentOrchestrator {
         var canvasAutoDrawBlocked: Boolean = false,
         var switchToInkPending: Boolean = false,
         var inkSwitchRejects: Int = 0,
-        var inkDefaultRejects: Int = 0
+        var inkDefaultRejects: Int = 0,
+        // Game/canvas screens (CanvasScreenPolicy): track visual change epoch and pending action.
+        var canvasScreen: Boolean = false,
+        var canvasEpoch: Int = 0,
+        var canvasThumb: PixelVerifier.Thumb? = null,
+        var canvasPackage: String = "",
+        var pendingCanvasAction: PendingCanvasAction? = null,
+        var blindCanvasSteps: Int = 0,
+        var consecutiveWaits: Int = 0
     )
+
+    private const val STEP_FRAME_REUSE_MS = 900L
+
+    internal data class PendingCanvasAction(
+        val kind: String,
+        val desc: String,
+        val targetKey: String,
+        val beforeFp: String,
+        val x: Int,
+        val y: Int
+    )
+
+    private fun canvasThumbOf(bitmap: Bitmap): PixelVerifier.Thumb? = try {
+        val n = 64
+        val scaled = Bitmap.createScaledBitmap(bitmap, n, n, true)
+        val pixels = IntArray(n * n)
+        scaled.getPixels(pixels, 0, n, 0, 0, n, n)
+        if (scaled !== bitmap) scaled.recycle()
+        PixelVerifier.thumbFromArgb(pixels, n, n)
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun isCanvasForRun(
+        appCtx: Context,
+        loopState: GuiLoopState,
+        view: ScreenVerifier.SnapshotView
+    ): Boolean = !loopState.vdActive &&
+        !loopState.goalIsDrawing &&
+        view.packageName != appCtx.packageName &&
+        !DrawingMacro.isDrawingAppPackage(view.packageName) &&
+        CanvasScreenPolicy.isCanvasScreen(view)
+
+    /**
+     * Secondary UI reading channel via Shizuku (`UiAutomation` with
+     * `FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES = 1`).
+     * Only queried when the primary accessibility tree is sparse or an incomplete WebView.
+     */
+    private suspend fun enrichWithSecondaryUiTree(
+        prefs: AgentPreferences,
+        snapshot: ScreenSnapshot,
+        virtualDisplayActive: Boolean
+    ): ScreenSnapshot {
+        val shizukuReady = runCatching { ShizukuBridge.hasPermission() }.getOrDefault(false)
+        if (!SecondaryUiTreeMerger.shouldQuerySecondary(
+                snapshot = snapshot,
+                deepReadEnabled = prefs.screenDeepReadEnabled,
+                shizukuReady = shizukuReady,
+                safetyEnabled = prefs.safetyGuardEnabled,
+                virtualDisplayActive = virtualDisplayActive
+            )
+        ) {
+            return snapshot
+        }
+        val secondaryJson = withTimeoutOrNull(1800L) {
+            runCatching { ShizukuBridge.dumpSecondaryUiTreeJson(maxNodes = 200) }.getOrNull()
+        } ?: return snapshot
+        val merged = SecondaryUiTreeMerger.parseAndMerge(
+            primary = snapshot,
+            secondaryJson = secondaryJson,
+            antiPromptInjectionEnabled = prefs.antiPromptInjectionEnabled,
+            safetyEnabled = prefs.safetyGuardEnabled
+        )
+        if (merged.used) {
+            pushState(
+                logEntry = "🔎 [Shizuku secondary tree] Added ${merged.addedCount} elements (${snapshot.elements.size}→${merged.snapshot.elements.size})"
+            )
+        }
+        return merged.snapshot
+    }
 
     private fun captureSnapshotFor(service: SkydiveAccessibilityService, vdActive: Boolean): ScreenSnapshot =
         if (vdActive && VirtualDisplayController.isActive()) {
@@ -2741,6 +2933,22 @@ object AgentOrchestrator {
         val afterView = snapshotToVerifierView(afterSnap)
         val diff = ScreenVerifier.computeChangeScore(beforeView, afterView)
         RunTrace.noteDiff(diff.score, diff.changed, diff.addedLabels, diff.removedLabels, diff.summary)
+
+        // Game/canvas screens: the UI tree rarely changes, so skip tree no-op verdict and judge from next image.
+        if (!diff.changed && state.canvasScreen) {
+            state.pendingCanvasAction = PendingCanvasAction(
+                actionKind,
+                actionDesc.replace('\n', ' ').take(140),
+                targetKey,
+                beforeFp,
+                tapX,
+                tapY
+            )
+            state.lastTapProducedNoChange = false
+            state.lastActionFeedback = "$actionKind sent. The UI tree cannot show its effect on this screen; judge from the next image."
+            pushState(logEntry = "🎮 [Canvas] Sent ${actionDesc.replace('\n', ' ').take(90)} — judging from next image")
+            return
+        }
 
         if (!diff.changed && beforePixelThumb != null && !state.vdActive && PixelVerifier.isDrawingGesture(actionKind)) {
             val afterThumb = state.service.captureVerificationThumb(beforePixelThumb.width, beforePixelThumb.height)

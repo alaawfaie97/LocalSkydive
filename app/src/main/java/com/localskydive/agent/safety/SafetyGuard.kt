@@ -1,5 +1,6 @@
 package com.localskydive.agent.safety
 
+import com.localskydive.agent.BuildConfig
 import com.localskydive.agent.accessibility.ScreenSnapshot
 import com.localskydive.agent.memory.SkillMemoryStore
 import java.util.concurrent.atomic.AtomicBoolean
@@ -14,7 +15,7 @@ enum class HandoffReason(val arabicLabel: String) {
 }
 
 object SafetyGuard {
-    private const val SELF_PACKAGE = "com.localskydive.agent"
+    private val SELF_PACKAGE: String = BuildConfig.APPLICATION_ID
     private val cancelled = AtomicBoolean(false)
 
     // Pure Kotlin mirrors of android.text.InputType masks/variations for JVM unit-testability.

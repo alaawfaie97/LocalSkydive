@@ -7,6 +7,7 @@ import com.localskydive.agent.engine.StepReviewMode
 import com.localskydive.agent.engine.StepReviewPolicy
 import com.localskydive.agent.engine.ThinkingPolicy
 import com.localskydive.agent.ink.InkStyle
+import com.localskydive.agent.voice.EdgeTtsCatalog
 import com.localskydive.agent.voice.GeminiTtsCatalog
 import java.security.SecureRandom
 
@@ -243,12 +244,19 @@ class AgentPreferences(context: Context) {
         get() = prefs.getBoolean(KEY_TTS_ENABLED, true)
         set(value) = prefs.edit().putBoolean(KEY_TTS_ENABLED, value).apply()
 
-    // Voice reply (TTS) engine selection — صوت الردود: الجهاز / Gemini TTS / تلقائي
-    /** android_tts | gemini_tts | auto */
+    // Voice reply (TTS) engine selection — Device / Edge TTS (Free) / Gemini TTS / Auto
+    /** android_tts | edge_tts | gemini_tts | auto */
     var voiceOutMode: String
         get() = GeminiTtsCatalog.normalizeVoiceOutMode(prefs.getString(KEY_VOICE_OUT_MODE, null))
         set(value) = prefs.edit()
             .putString(KEY_VOICE_OUT_MODE, GeminiTtsCatalog.normalizeVoiceOutMode(value))
+            .apply()
+
+    /** Free Edge Neural TTS voice (default: en-US-AndrewMultilingualNeural) */
+    var ttsEdgeVoice: String
+        get() = EdgeTtsCatalog.normalizeVoice(prefs.getString(KEY_TTS_EDGE_VOICE, null))
+        set(value) = prefs.edit()
+            .putString(KEY_TTS_EDGE_VOICE, EdgeTtsCatalog.normalizeVoice(value))
             .apply()
 
     /** gemini-3.8-flash-tts (افتراضي) | gemini-3.8-flash-lite-tts */
@@ -534,6 +542,7 @@ class AgentPreferences(context: Context) {
         const val VOICE_ANDROID_OFFLINE = "android_offline"
 
         const val VOICE_OUT_ANDROID = GeminiTtsCatalog.VOICE_OUT_ANDROID
+        const val VOICE_OUT_EDGE = GeminiTtsCatalog.VOICE_OUT_EDGE
         const val VOICE_OUT_GEMINI = GeminiTtsCatalog.VOICE_OUT_GEMINI
         const val VOICE_OUT_AUTO = GeminiTtsCatalog.VOICE_OUT_AUTO
         const val DEFAULT_VOICE_OUT_MODE = VOICE_OUT_AUTO
@@ -572,6 +581,7 @@ class AgentPreferences(context: Context) {
         private const val KEY_TURBO_DECISION = "use_turbo_decision"
         private const val KEY_TTS_ENABLED = "tts_enabled"
         private const val KEY_VOICE_OUT_MODE = "voice_out_mode"
+        private const val KEY_TTS_EDGE_VOICE = "tts_edge_voice"
         private const val KEY_TTS_GEMINI_MODEL = "tts_gemini_model"
         private const val KEY_TTS_GEMINI_VOICE = "tts_gemini_voice"
         private const val KEY_TTS_GEMINI_STYLE = "tts_gemini_style"

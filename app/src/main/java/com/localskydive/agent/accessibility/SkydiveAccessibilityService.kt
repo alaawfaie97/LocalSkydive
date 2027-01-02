@@ -17,6 +17,7 @@ import android.graphics.Typeface
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Base64
 import android.util.DisplayMetrics
 import android.util.Log
@@ -33,6 +34,9 @@ import com.localskydive.agent.overlay.SkydiveOverlays
 import com.localskydive.agent.overlay.TapIndicatorOverlay
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.util.Collections
 import java.util.WeakHashMap
@@ -114,6 +118,41 @@ class SkydiveAccessibilityService : AccessibilityService() {
             Thread(r, "skydive-frame-thumb").apply { isDaemon = true }
         }
     }
+
+    /**
+     * Serializes screenshot requests so `lastShotAcceptedAtMs` and `sharedFrame` are only accessed
+     * under this mutex.
+     */
+    private val screenshotMutex = Mutex()
+    private var lastShotAcceptedAtMs = 0L
+    private var sharedFrame: SharedFrame? = null
+
+    /** Human-readable reason for the most recent screenshot failure; empty after a successful capture. */
+    @Volatile
+    var lastScreenshotFailure: String = ""
+        private set
+
+    /**
+     * Controls frame reuse and retry behavior for a screenshot request.
+     *
+     * @param reuseWithinMs Accept a cached frame up to this age instead of capturing a new one (0 = always fresh).
+     * @param keepForReuse Retain a copy so a follow-up consumer on the same screen can reuse it.
+     * @param maxWaitMs Maximum total wait when retrying system interval rejections (0 = no wait).
+     */
+    data class FrameRequest(
+        val reuseWithinMs: Long = 0L,
+        val keepForReuse: Boolean = false,
+        val maxWaitMs: Long = ScreenshotRetryPolicy.DEFAULT_MAX_WAIT_MS
+    )
+
+    private class SharedFrame(
+        val bitmap: Bitmap,
+        val takenAtMs: Long,
+        val interactionGen: Long,
+        val windowGen: Long
+    )
+
+    private class ShotOutcome(val bitmap: Bitmap?, val errorCode: Int = 0)
 
     private val screenOffReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -1509,8 +1548,9 @@ class SkydiveAccessibilityService : AccessibilityService() {
         maxWidth: Int = 540,
         jpegQuality: Int = 68,
         somSnapshot: ScreenSnapshot? = null,
-        nativeFrameSink: ((Bitmap) -> Unit)? = null
-    ): String? = captureScreenshotWithEpoch(maxWidth, jpegQuality, somSnapshot, nativeFrameSink)?.base64
+        nativeFrameSink: ((Bitmap) -> Unit)? = null,
+        frame: FrameRequest = FrameRequest()
+    ): String? = captureScreenshotWithEpoch(maxWidth, jpegQuality, somSnapshot, nativeFrameSink, frame)?.base64
 
     /**
      * 🖌️ v2.1.0 — لقطة مصغّرة (64×64 افتراضياً) لمقارنة البكسل قبل/بعد إيماءات الرسم.
@@ -1629,7 +1669,8 @@ class SkydiveAccessibilityService : AccessibilityService() {
         maxDim: Int = DrawDebugRecorder.MAX_DIM_PX,
         jpegQuality: Int = DrawDebugRecorder.JPEG_QUALITY
     ): DrawDebugRecorder.Frame? {
-        val full = captureSoftwareBitmap() ?: return null
+        // Diagnostic frame only: do not delay drawing if the system rejects it.
+        val full = captureSoftwareBitmap(FrameRequest(maxWaitMs = 0L)) ?: return null
         return try {
             val limit = maxDim.coerceIn(32, 720)
             val scale = minOf(
@@ -1670,7 +1711,7 @@ class SkydiveAccessibilityService : AccessibilityService() {
      * تُستخدم لخطوات لم تلتقط فيها الحلقة صورة للموديل (skipNextScreenshot / Vision OFF / zoom crop).
      */
     suspend fun captureTraceNativeFrame(onBitmap: (Bitmap) -> Unit): Boolean {
-        val bmp = captureSoftwareBitmap() ?: return false
+        val bmp = captureSoftwareBitmap(FrameRequest(reuseWithinMs = TRACE_REUSE_MS, maxWaitMs = 0L)) ?: return false
         return try {
             onBitmap(bmp)
             true
@@ -1688,9 +1729,10 @@ class SkydiveAccessibilityService : AccessibilityService() {
         maxWidth: Int = 540,
         jpegQuality: Int = 68,
         somSnapshot: ScreenSnapshot? = null,
-        nativeFrameSink: ((Bitmap) -> Unit)? = null
+        nativeFrameSink: ((Bitmap) -> Unit)? = null,
+        frame: FrameRequest = FrameRequest()
     ): CapturedScreenshot? {
-        val swBitmap = captureSoftwareBitmap() ?: return null
+        val swBitmap = captureSoftwareBitmap(frame) ?: return null
         // t_c367c780: تمرير اللقطة الكاملة (native) لطالب الأثر (يأخذ نسخة قابلة للتعديل ويكتبها بالخلفية).
         if (nativeFrameSink != null) {
             try {
@@ -1755,9 +1797,17 @@ class SkydiveAccessibilityService : AccessibilityService() {
         bottomNorm: Float,
         maxWidth: Int = 720,
         jpegQuality: Int = 82,
-        somSnapshot: ScreenSnapshot? = null
+        somSnapshot: ScreenSnapshot? = null,
+        nativeFrameSink: ((Bitmap) -> Unit)? = null,
+        frame: FrameRequest = FrameRequest()
     ): String? {
-        val full = captureSoftwareBitmap() ?: return null
+        val full = captureSoftwareBitmap(frame) ?: return null
+        if (nativeFrameSink != null) {
+            try {
+                nativeFrameSink(full)
+            } catch (_: Throwable) {
+            }
+        }
         return try {
             val scaleFactor = if (maxOf(leftNorm, topNorm, rightNorm, bottomNorm) > 1.5f) 1000f else 1f
             var l = (leftNorm / scaleFactor).coerceIn(0f, 1f)
@@ -2010,40 +2060,116 @@ class SkydiveAccessibilityService : AccessibilityService() {
         }
     }
 
-    private suspend fun captureSoftwareBitmap(): Bitmap? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
-        return suspendCancellableCoroutine { cont ->
-            try {
-                takeScreenshot(
-                    Display.DEFAULT_DISPLAY,
-                    mainExecutor,
-                    object : TakeScreenshotCallback {
-                        override fun onSuccess(screenshot: ScreenshotResult) {
-                            try {
-                                val hwBuffer = screenshot.hardwareBuffer
-                                val hwBitmap = Bitmap.wrapHardwareBuffer(hwBuffer, screenshot.colorSpace)
-                                hwBuffer.close()
-                                if (hwBitmap == null) {
-                                    if (cont.isActive) cont.resume(null)
-                                    return
-                                }
-                                val swBitmap = hwBitmap.copy(Bitmap.Config.ARGB_8888, true)
-                                hwBitmap.recycle()
-                                if (cont.isActive) cont.resume(swBitmap)
-                                else swBitmap?.recycle()
-                            } catch (_: Throwable) {
-                                if (cont.isActive) cont.resume(null)
-                            }
-                        }
+    /** Releases any retained shared screenshot frame. */
+    suspend fun releaseSharedFrame() {
+        screenshotMutex.withLock { dropSharedFrame() }
+    }
 
-                        override fun onFailure(errorCode: Int) {
-                            if (cont.isActive) cont.resume(null)
+    private suspend fun captureSoftwareBitmap(request: FrameRequest = FrameRequest()): Bitmap? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        return screenshotMutex.withLock {
+            val now = SystemClock.elapsedRealtime()
+            val shared = sharedFrame
+            if (shared != null && ScreenshotRetryPolicy.canReuse(
+                    ageMs = now - shared.takenAtMs,
+                    reuseWithinMs = request.reuseWithinMs,
+                    sameInteraction = shared.interactionGen == interactionGeneration,
+                    sameWindow = shared.windowGen == windowGeneration
+                )
+            ) {
+                // Callers recycle the returned bitmap, so hand out a copy when keeping the frame.
+                val copy = if (request.keepForReuse) copyOrNull(shared.bitmap) else null
+                if (copy != null) return@withLock copy
+                sharedFrame = null
+                return@withLock shared.bitmap
+            }
+            dropSharedFrame()
+            val interactionGen = interactionGeneration
+            val windowGen = windowGeneration
+            val fresh = takeScreenshotWithRetry(request.maxWaitMs)
+            if (fresh != null && request.keepForReuse) {
+                copyOrNull(fresh)?.let { copy ->
+                    sharedFrame = SharedFrame(copy, SystemClock.elapsedRealtime(), interactionGen, windowGen)
+                }
+            }
+            fresh
+        }
+    }
+
+    private fun copyOrNull(bitmap: Bitmap): Bitmap? = try {
+        bitmap.copy(Bitmap.Config.ARGB_8888, true)
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun dropSharedFrame() {
+        val old = sharedFrame ?: return
+        sharedFrame = null
+        if (!old.bitmap.isRecycled) old.bitmap.recycle()
+    }
+
+    private suspend fun takeScreenshotWithRetry(maxWaitMs: Long): Bitmap? {
+        var attempt = 0
+        var waitedMs = 0L
+        while (true) {
+            val requestedAt = SystemClock.elapsedRealtime()
+            val outcome = withTimeoutOrNull(SCREENSHOT_REPLY_TIMEOUT_MS) { takeScreenshotOnce() }
+                ?: ShotOutcome(null, ScreenshotRetryPolicy.ERROR_NO_REPLY)
+            if (outcome.bitmap != null) {
+                lastShotAcceptedAtMs = requestedAt
+                lastScreenshotFailure = ""
+                return outcome.bitmap
+            }
+            val waitMs = ScreenshotRetryPolicy.nextDelayMs(
+                errorCode = outcome.errorCode,
+                attempt = attempt,
+                sinceAcceptedMs = if (lastShotAcceptedAtMs > 0L) requestedAt - lastShotAcceptedAtMs else -1L,
+                waitedMs = waitedMs,
+                maxWaitMs = maxWaitMs
+            )
+            if (waitMs < 0L) {
+                lastScreenshotFailure = ScreenshotRetryPolicy.describe(outcome.errorCode)
+                Log.w(TAG, "takeScreenshot failed: code=${outcome.errorCode} attempts=${attempt + 1} waited=${waitedMs}ms")
+                return null
+            }
+            delay(waitMs)
+            waitedMs += waitMs
+            attempt++
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private suspend fun takeScreenshotOnce(): ShotOutcome = suspendCancellableCoroutine { cont ->
+        try {
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                mainExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        val swBitmap = try {
+                            val hwBuffer = screenshot.hardwareBuffer
+                            val hwBitmap = Bitmap.wrapHardwareBuffer(hwBuffer, screenshot.colorSpace)
+                            hwBuffer.close()
+                            hwBitmap?.copy(Bitmap.Config.ARGB_8888, true).also { hwBitmap?.recycle() }
+                        } catch (_: Throwable) {
+                            null
+                        }
+                        when {
+                            !cont.isActive -> swBitmap?.recycle()
+                            swBitmap == null ->
+                                cont.resume(ShotOutcome(null, ScreenshotRetryPolicy.ERROR_EMPTY_BUFFER))
+                            else -> cont.resume(ShotOutcome(swBitmap))
                         }
                     }
-                )
-            } catch (_: Throwable) {
-                if (cont.isActive) cont.resume(null)
-            }
+
+                    override fun onFailure(errorCode: Int) {
+                        if (cont.isActive) cont.resume(ShotOutcome(null, errorCode))
+                    }
+                }
+            )
+        } catch (e: Throwable) {
+            Log.w(TAG, "takeScreenshot request failed", e)
+            if (cont.isActive) cont.resume(ShotOutcome(null, ScreenshotRetryPolicy.ERROR_EXCEPTION))
         }
     }
 
@@ -2057,6 +2183,8 @@ class SkydiveAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val TAG = "SkydiveA11yService"
+        private const val SCREENSHOT_REPLY_TIMEOUT_MS = 3_000L
+        private const val TRACE_REUSE_MS = 600L
         private const val MAX_TRAVERSAL_DEPTH = 36
         private const val MAX_RAW_ELEMENTS = 420
         private const val MAX_ELEMENTS = 220

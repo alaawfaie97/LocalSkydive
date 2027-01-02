@@ -21,6 +21,7 @@
     <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- Discover installed apps so "open <app>" works for any installed app -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission" />
@@ -270,6 +271,12 @@
                 <action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" />
             </intent-filter>
         </activity>
+        <activity
+            android:name=".ui.WidgetInputActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:theme="@style/Theme.LocalSkydive.AskSheet"
+            android:windowSoftInputMode="adjustResize" />
         <receiver
             android:name=".widget.AgentWidgetProvider"
             android:exported="true"
@@ -284,6 +291,17 @@
         <receiver
             android:name=".widget.AgentWidgetButtonReceiver"
             android:exported="false" />
+        <receiver
+            android:name=".widget.WidgetSystemRefreshReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+                <action android:name="android.intent.action.DATE_CHANGED" />
+            </intent-filter>
+        </receiver>
 
         <!-- Share RunTrace ZIP exports via FileProvider from cacheDir/exports -->
         <provider

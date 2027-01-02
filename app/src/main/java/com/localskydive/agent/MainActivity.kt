@@ -90,6 +90,7 @@ import com.localskydive.agent.tools.ShizukuBridge
 import com.localskydive.agent.tools.SkydiveNotificationListener
 import com.localskydive.agent.ui.ControlsWait
 import com.localskydive.agent.virtualdisplay.VirtualDisplayController
+import com.localskydive.agent.voice.EdgeTtsCatalog
 import com.localskydive.agent.voice.GeminiAudioTranscriber
 import com.localskydive.agent.voice.GeminiTtsCatalog
 import com.localskydive.agent.voice.TtsResult
@@ -547,16 +548,22 @@ class MainActivity : AppCompatActivity() {
     private fun updateGeminiAuxKeyVisibility() {
         val show = prefs.voiceMode == AgentPreferences.VOICE_GEMINI ||
             binding.chkTurboDecision.isChecked ||
-            prefs.voiceOutMode != AgentPreferences.VOICE_OUT_ANDROID
+            prefs.voiceOutMode == AgentPreferences.VOICE_OUT_GEMINI ||
+            prefs.voiceOutMode == AgentPreferences.VOICE_OUT_AUTO
         binding.edtGeminiAudioKey.visibility = if (show) View.VISIBLE else View.GONE
     }
 
-    /** تحديث واجهة صوت نطق الردود (المصدر/الموديل/الصوت/الأسلوب) مع توضيح هل الصوت من جوجل أم من الجهاز. */
+    /** Refresh spoken replies UI (source, Edge voice, Gemini model/voice/style, and status summary). */
     private fun refreshVoiceOutUi() {
         val mode = prefs.voiceOutMode
         binding.btnVoiceOutAndroid.alpha = if (mode == AgentPreferences.VOICE_OUT_ANDROID) 1.0f else 0.45f
+        binding.btnVoiceOutEdge.alpha = if (mode == AgentPreferences.VOICE_OUT_EDGE) 1.0f else 0.45f
         binding.btnVoiceOutGemini.alpha = if (mode == AgentPreferences.VOICE_OUT_GEMINI) 1.0f else 0.45f
         binding.btnVoiceOutAuto.alpha = if (mode == AgentPreferences.VOICE_OUT_AUTO) 1.0f else 0.45f
+
+        val edgeVoice = EdgeTtsCatalog.normalizeVoice(prefs.ttsEdgeVoice)
+        val edgeVoiceLabel = EdgeTtsCatalog.labelFor(edgeVoice)
+        binding.btnPickEdgeVoice.text = "🌐 $edgeVoiceLabel"
 
         val modelId = prefs.ttsGeminiModel
         val modelLabel = GeminiTtsCatalog.MODELS.firstOrNull { it.id == modelId }?.labelAr ?: modelId
@@ -571,27 +578,51 @@ class MainActivity : AppCompatActivity() {
         val hasKey = binding.edtGeminiAudioKey.text?.toString()?.trim().orEmpty().isNotBlank() ||
             prefs.resolvedGeminiKey().isNotBlank()
         val sourceLine = when (mode) {
+            AgentPreferences.VOICE_OUT_EDGE ->
+                "🌐 Edge Neural TTS (Free · No API key)"
             AgentPreferences.VOICE_OUT_GEMINI ->
-                if (hasKey) "✨ Google — Gemini TTS (High quality)"
-                else "✨ Google — ⚠️ No Gemini key; falls back to Device TTS"
+                if (hasKey) "✨ Google — Gemini TTS (Edge Free → Device fallback)"
+                else "✨ Google — ⚠️ No Gemini key; falls back to Edge Free → Device"
             AgentPreferences.VOICE_OUT_ANDROID -> "📱 Device — Android TTS"
             else ->
-                if (hasKey) "⚡ Auto — Google Gemini TTS → Device fallback"
-                else "⚡ Auto — No Gemini key; using Device TTS"
+                if (hasKey) "⚡ Auto — Gemini → Edge Free → Device"
+                else "⚡ Auto — No Gemini key; using Edge Free → Device"
         }
         binding.txtTtsStatus.text = buildString {
             appendLine("🔊 Source: $sourceLine")
-            appendLine("🧠 Model: $modelId")
-            append("🎙️ Voice: $voiceLabel · 💬 Style: $styleLabel (${prefs.ttsGeminiLanguageHint})")
+            if (mode == AgentPreferences.VOICE_OUT_EDGE) {
+                append("🌐 Edge voice: $edgeVoiceLabel")
+            } else {
+                appendLine("🧠 Model: $modelId · 🌐 Edge fallback: $edgeVoiceLabel")
+                append("🎙️ Voice: $voiceLabel · 💬 Style: $styleLabel (${prefs.ttsGeminiLanguageHint})")
+            }
         }
     }
 
-    private fun setVoiceOutMode(mode: String, labelAr: String) {
+    private fun setVoiceOutMode(mode: String, label: String) {
         prefs.voiceOutMode = mode
         TtsSpeaker.setMode(prefs.voiceOutMode)
         refreshVoiceOutUi()
         updateGeminiAuxKeyVisibility()
-        Toast.makeText(this, "Spoken replies: $labelAr", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "Spoken replies: $label", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun showEdgeVoicePickerDialog() {
+        val voices = EdgeTtsCatalog.VOICES
+        val current = EdgeTtsCatalog.normalizeVoice(prefs.ttsEdgeVoice)
+        val checked = voices.indexOfFirst { it.shortName.equals(current, ignoreCase = true) }.coerceAtLeast(0)
+        val labels = voices.map { it.label }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("🌐 Select Edge Free Voice")
+            .setSingleChoiceItems(labels, checked) { dialog, idx ->
+                prefs.ttsEdgeVoice = voices[idx].shortName
+                TtsSpeaker.reloadSettings(this)
+                refreshVoiceOutUi()
+                Toast.makeText(this, "Edge voice: ${voices[idx].label}", Toast.LENGTH_SHORT).show()
+                dialog.dismiss()
+            }
+            .setNegativeButton("Close", null)
+            .show()
     }
 
     private fun showTtsModelPickerDialog() {
@@ -660,20 +691,21 @@ class MainActivity : AppCompatActivity() {
         binding.txtTtsTestResult.setTextColor(ContextCompat.getColor(this, R.color.accent_blue_soft))
         TtsSpeaker.speak(this, "Hello! LocalSkydive voice output is working properly.") { res: TtsResult ->
             runOnUiThread {
-                val engineAr = if (res.usedGemini) {
-                    "Google Gemini TTS (High quality)"
-                } else {
-                    "Device Voice (Android TTS)"
+                val modelSuffix = res.modelLabel?.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""
+                val engineLabel = when {
+                    res.usedGemini -> "Google Gemini TTS$modelSuffix"
+                    res.usedEdge || res.engine == TtsResult.ENGINE_EDGE -> "Edge Neural TTS (Free)$modelSuffix"
+                    else -> "Device Voice (Android TTS)$modelSuffix"
                 }
                 val reasonSuffix = res.fallbackReason?.let { " — Reason: $it" } ?: ""
-                binding.txtTtsTestResult.text = "🧪 Last test — via: $engineAr$reasonSuffix"
+                binding.txtTtsTestResult.text = "🧪 Last test — via: $engineLabel$reasonSuffix"
                 binding.txtTtsTestResult.setTextColor(
                     ContextCompat.getColor(
                         this@MainActivity,
-                        if (res.usedGemini) R.color.accent_green_soft else R.color.accent_amber
+                        if (res.usedGemini || res.usedEdge) R.color.accent_green_soft else R.color.accent_amber
                     )
                 )
-                Toast.makeText(this@MainActivity, "🔊 $engineAr", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this@MainActivity, "🔊 $engineLabel", Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -1316,12 +1348,16 @@ class MainActivity : AppCompatActivity() {
         binding.btnVoiceOutAndroid.setOnClickListener {
             setVoiceOutMode(AgentPreferences.VOICE_OUT_ANDROID, "Device Voice (Android TTS)")
         }
+        binding.btnVoiceOutEdge.setOnClickListener {
+            setVoiceOutMode(AgentPreferences.VOICE_OUT_EDGE, "Edge Neural TTS (Free)")
+        }
         binding.btnVoiceOutGemini.setOnClickListener {
             setVoiceOutMode(AgentPreferences.VOICE_OUT_GEMINI, "Google Gemini TTS (High quality)")
         }
         binding.btnVoiceOutAuto.setOnClickListener {
-            setVoiceOutMode(AgentPreferences.VOICE_OUT_AUTO, "Auto (Google with Device fallback)")
+            setVoiceOutMode(AgentPreferences.VOICE_OUT_AUTO, "Auto (Gemini → Edge Free → Device)")
         }
+        binding.btnPickEdgeVoice.setOnClickListener { showEdgeVoicePickerDialog() }
         binding.btnPickTtsModel.setOnClickListener { showTtsModelPickerDialog() }
         binding.btnPickTtsVoice.setOnClickListener { showTtsVoicePickerDialog() }
         binding.btnPickTtsStyle.setOnClickListener { showTtsStylePickerDialog() }

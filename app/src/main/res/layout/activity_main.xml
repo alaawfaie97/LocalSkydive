@@ -1819,29 +1819,50 @@
                             android:id="@+id/btnVoiceOutAndroid"
                             android:layout_width="0dp"
                             android:layout_height="40dp"
-                            android:layout_marginEnd="3dp"
+                            android:layout_marginEnd="2dp"
                             android:layout_weight="1"
+                            android:paddingHorizontal="2dp"
                             android:text="📱 Device"
-                            android:textSize="11sp" />
+                            android:textSize="10sp" />
+
+                        <Button
+                            android:id="@+id/btnVoiceOutEdge"
+                            android:layout_width="0dp"
+                            android:layout_height="40dp"
+                            android:layout_marginHorizontal="2dp"
+                            android:layout_weight="1.2"
+                            android:paddingHorizontal="2dp"
+                            android:text="🌐 Edge Free"
+                            android:textSize="10sp" />
 
                         <Button
                             android:id="@+id/btnVoiceOutGemini"
                             android:layout_width="0dp"
                             android:layout_height="40dp"
-                            android:layout_marginHorizontal="3dp"
+                            android:layout_marginHorizontal="2dp"
                             android:layout_weight="1"
+                            android:paddingHorizontal="2dp"
                             android:text="✨ Google"
-                            android:textSize="11sp" />
+                            android:textSize="10sp" />
 
                         <Button
                             android:id="@+id/btnVoiceOutAuto"
                             android:layout_width="0dp"
                             android:layout_height="40dp"
-                            android:layout_marginStart="3dp"
+                            android:layout_marginStart="2dp"
                             android:layout_weight="1"
+                            android:paddingHorizontal="2dp"
                             android:text="⚡ Auto"
-                            android:textSize="11sp" />
+                            android:textSize="10sp" />
                     </LinearLayout>
+
+                    <Button
+                        android:id="@+id/btnPickEdgeVoice"
+                        android:layout_width="match_parent"
+                        android:layout_height="40dp"
+                        android:layout_marginTop="6dp"
+                        android:text="🌐 Andrew (Multilingual · Male)"
+                        android:textSize="11sp" />
 
                     <LinearLayout
                         android:layout_width="match_parent"
@@ -1902,7 +1923,7 @@
                         android:layout_height="wrap_content"
                         android:layout_marginTop="8dp"
                         android:lineSpacingExtra="3dp"
-                        android:text="Spoken replies: Auto (Google → Device fallback)"
+                        android:text="Spoken replies: Auto (Gemini → Edge Free → Device)"
                         android:textColor="@color/text_secondary"
                         android:textSize="12sp" />
 
@@ -1921,7 +1942,7 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="6dp"
-                        android:text="Replies are capped at ~260 chars — Google mode requires a Gemini API key (Section 5)."
+                        android:text="Replies are capped at ~260 chars — Edge Free requires no API key; Google mode requires a Gemini API key (Section 5)."
                         android:textColor="@color/text_muted"
                         android:textSize="11sp" />
                 </LinearLayout>

@@ -35,6 +35,9 @@ data class WidgetNode(
     val activeColor: Int? = null,
     val tap: Int = -1,
     val showIf: String = "",
+    /** Dynamic color templates such as `{item:0.color}`. */
+    val colorExpr: String = "",
+    val bgExpr: String = "",
     val points: List<Float> = emptyList()
 ) {
     val isContainer: Boolean get() = type == "column" || type == "row" || type == "stack"
@@ -110,16 +113,24 @@ object WidgetDesignParser {
             if (v.isNotEmpty() && v !in allowed) errors.add("$where.$key: ${allowed.joinToString(" or ")}")
             return v
         }
+        fun isColorTemplate(raw: String): Boolean =
+            raw.startsWith("{") && raw.endsWith("}") && raw.length in 3..WidgetTemplate.MAX_TEMPLATE_CHARS
         fun colors(key: String): List<Int> {
             val raw = when (val v = o.opt(key)) {
                 null, JSONObject.NULL -> return emptyList()
                 is JSONArray -> (0 until v.length()).map { v.optString(it) }
-                else -> listOf(v.toString())
+                else -> {
+                    val s = v.toString().trim()
+                    if (isColorTemplate(s)) return emptyList()
+                    listOf(s)
+                }
             }
             val parsed = raw.mapNotNull { color(it) }
             if (parsed.size != raw.size || raw.size !in 1..3) errors.add("$where.$key must be #RRGGBB or #RRGGBBAA, or an array of 2-3 colors for a gradient")
             return parsed.take(3)
         }
+        fun colorTemplate(key: String): String =
+            (o.opt(key) as? String)?.trim()?.takeIf { isColorTemplate(it) }.orEmpty()
 
         val kids = ArrayList<WidgetNode>()
         (o.opt("children") as? JSONArray)?.let { arr ->
@@ -187,7 +198,9 @@ object WidgetDesignParser {
             activeBg = colors("active_bg"),
             activeColor = colors("active_color").firstOrNull(),
             tap = num("tap", -1f, -1f..(AgentWidgetFormat.MAX_BUTTONS - 1f)).toInt(),
-            showIf = showIf
+            showIf = showIf,
+            colorExpr = colorTemplate("color"),
+            bgExpr = colorTemplate("bg")
         )
     }
 }
@@ -228,6 +241,10 @@ object WidgetCanvasLayout {
 
     private fun resolve(n: WidgetNode, s: WidgetDataSnapshot, inherited: Int?, active: Boolean): WidgetNode {
         val rendered = WidgetTemplate.render(n.text, s)
+        val dynColor = n.colorExpr.takeIf { it.isNotEmpty() }
+            ?.let { WidgetTemplate.renderOrNull(it, s)?.let(WidgetDesignParser::color) }
+        val dynBg = n.bgExpr.takeIf { it.isNotEmpty() }
+            ?.let { WidgetTemplate.renderOrNull(it, s)?.let(WidgetDesignParser::color)?.let(::listOf) }.orEmpty()
         return n.copy(
             children = n.children.filter { it.showIf.isEmpty() || WidgetTemplate.test(it.showIf, s) }.map {
                 val own = it.whenNext.isNotEmpty() && it.whenNext == s.extra["next_label"]
@@ -236,8 +253,8 @@ object WidgetCanvasLayout {
             text = if (n.map.isEmpty()) rendered else n.map[rendered] ?: n.map["*"] ?: rendered,
             value = if (n.type == "chart") "" else WidgetTemplate.renderOrNull(n.value, s).orEmpty(),
             points = if (n.type == "chart") WidgetTemplate.numbers(n.value, s).drop(n.from).let { if (n.count > 0) it.take(n.count) else it.take(60) } else emptyList(),
-            bg = if (active && n.activeBg.isNotEmpty()) n.activeBg else n.bg,
-            color = inherited ?: n.color
+            bg = if (active && n.activeBg.isNotEmpty()) n.activeBg else dynBg.ifEmpty { n.bg },
+            color = inherited ?: dynColor ?: n.color
         )
     }
 
@@ -480,8 +497,10 @@ object WidgetDesigns {
     fun pick(spec: AgentWidgetSpec, resolved: ResolvedWidget, snapshot: WidgetDataSnapshot, w: Float, h: Float): WidgetNode {
         val compact = isCompact(w, h)
         val own = WidgetDesignParser.parseStored(if (compact && spec.compact.isNotEmpty()) spec.compact else spec.design)
-        return if (own != null && (!compact || spec.compact.isNotEmpty())) WidgetCanvasLayout.resolve(own, withExtras(snapshot, resolved))
-        else if (compact) defaultCompact(resolved) else defaultFull(resolved)
+        return if (own != null && (!compact || spec.compact.isNotEmpty())) {
+            val enriched = WidgetFormulaEvaluator.evaluate(spec, snapshot)
+            WidgetCanvasLayout.resolve(own, withExtras(enriched, resolved))
+        } else if (compact) defaultCompact(resolved) else defaultFull(resolved)
     }
 
     fun withExtras(s: WidgetDataSnapshot, r: ResolvedWidget): WidgetDataSnapshot = s.copy(
@@ -549,8 +568,16 @@ object WidgetDesigns {
         val palette = WidgetPalette.of(spec.style)
         fun check(name: String, json: String, sizes: List<Pair<Float, Float>>) {
             if (json.isEmpty()) return
-            val states = listOf(snapshot) + spec.vars.filter { json.contains("{var:${it.id}}") && json.contains("show_if") }
-                .flatMap { v -> (v.min..minOf(v.max, v.min + 5)).map { snapshot.copy(vars = snapshot.vars + (v.id to it)) } }
+            val base = WidgetFormulaEvaluator.evaluate(spec, snapshot)
+            val extra = ArrayList<WidgetDataSnapshot>()
+            if (spec.items.isNotEmpty() && json.contains("{items:all_green}")) {
+                val allGreen = base.rankedItems.isNotEmpty() && base.rankedItems.all { it.status == "green" }
+                val targetStatus = if (allGreen) "red" else "green"
+                val targetColor = WidgetFormulaEvaluator.statusColor(targetStatus)
+                extra.add(base.copy(rankedItems = base.rankedItems.map { it.copy(status = targetStatus, color = targetColor) }))
+            }
+            val states = listOf(base) + extra + spec.vars.filter { json.contains("{var:${it.id}}") && json.contains("show_if") }
+                .flatMap { v -> (v.min..minOf(v.max, v.min + 5)).map { base.copy(vars = base.vars + (v.id to it)) } }
             for ((w, h) in sizes) for (state in states) {
                 val r = WidgetCanvasLayout.layout(pick(spec, resolved, state, w, h), w, h, palette, m)
                 val at = "$name at ${w.toInt()}×${h.toInt()}"

@@ -19,15 +19,18 @@ data class TtsModelOption(val id: String, val labelAr: String, val detailAr: Str
 data class TtsVoiceOption(val name: String, val labelAr: String)
 data class TtsStyleOption(val id: String, val labelAr: String, val languageHint: String)
 
-/** نتيجة اختيار مصدر النطق (جوجل أو الجهاز) — تُرسل لواجهة الاختبار. */
+/** Result of selecting a speech engine (Gemini, Edge TTS, or Android device TTS). */
 data class TtsResult(
     val engine: String,
-    val fallbackReason: String? = null
+    val fallbackReason: String? = null,
+    val modelLabel: String? = null
 ) {
     val usedGemini: Boolean get() = engine == ENGINE_GEMINI
+    val usedEdge: Boolean get() = engine == ENGINE_EDGE
 
     companion object {
         const val ENGINE_GEMINI = "gemini_tts"
+        const val ENGINE_EDGE = "edge_tts"
         const val ENGINE_ANDROID = "android_tts"
     }
 }
@@ -51,6 +54,7 @@ object GeminiTtsCatalog {
     const val API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
     const val VOICE_OUT_ANDROID = "android_tts"
+    const val VOICE_OUT_EDGE = "edge_tts"
     const val VOICE_OUT_GEMINI = "gemini_tts"
     const val VOICE_OUT_AUTO = "auto"
 
@@ -88,6 +92,7 @@ object GeminiTtsCatalog {
         val v = raw?.trim()?.lowercase().orEmpty()
         return when (v) {
             VOICE_OUT_ANDROID, "android", "device" -> VOICE_OUT_ANDROID
+            VOICE_OUT_EDGE, "edge", "microsoft" -> VOICE_OUT_EDGE
             VOICE_OUT_GEMINI, "gemini", "google" -> VOICE_OUT_GEMINI
             else -> VOICE_OUT_AUTO
         }
@@ -262,6 +267,9 @@ object TtsSourcePolicy {
         val m = GeminiTtsCatalog.normalizeVoiceOutMode(mode)
         if (m == GeminiTtsCatalog.VOICE_OUT_ANDROID) {
             return TtsSourceDecision(false, "Mode: Device TTS")
+        }
+        if (m == GeminiTtsCatalog.VOICE_OUT_EDGE) {
+            return TtsSourceDecision(false, "Mode: Edge TTS (Free)")
         }
         if (!hasGeminiKey) {
             return TtsSourceDecision(false, "Gemini API key not configured")

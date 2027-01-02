@@ -187,4 +187,63 @@ class AgentWidgetLiveTest {
             ```"""))
         assertNull(AgentWidgetSchema.unsupportedReason(prayer))
     }
+
+    @Test
+    fun nextEvent_withArabicTimeFilter_picksIshaNotAsr() {
+        val spec = ok(
+            """{"v":1,"title":"Prayer times",
+            "data":[{"id":"p","url":"https://api.aladhan.com/v1/timingsByCity/{today_dmy}?city=Jeddah&country=SA"}],
+            "next_event":{"tz":"Asia/Riyadh","items":[
+              {"label":"Fajr","at":"{p:data.timings.Fajr|time}"},
+              {"label":"Dhuhr","at":"{p:data.timings.Dhuhr|time}"},
+              {"label":"Asr","at":"{p:data.timings.Asr|time}"},
+              {"label":"Maghrib","at":"{p:data.timings.Maghrib|time}"},
+              {"label":"Isha","at":"{p:data.timings.Isha|time}"}
+            ]}}"""
+        )
+        val at183457 = ZonedDateTime.of(2027, 1, 1, 18, 34, 57, 0, riyadh)
+        val eEvening = AgentWidgetResolver.resolveEvent(spec, snap(at183457, "p" to prayerBody))
+        assertEquals("Isha", eEvening?.label)
+        assertEquals(at(19, 22).toInstant().toEpochMilli(), eEvening?.atMs)
+        assertEquals("7:22 PM", eEvening?.timeText)
+        assertEquals(at(17, 52).toInstant().toEpochMilli(), eEvening?.fromMs)
+
+        val eAfternoon = AgentWidgetResolver.resolveEvent(spec, snap(at(16, 0), "p" to prayerBody))
+        assertEquals("Maghrib", eAfternoon?.label)
+        assertEquals(at(17, 52).toInstant().toEpochMilli(), eAfternoon?.atMs)
+
+        val eNight = AgentWidgetResolver.resolveEvent(spec, snap(at(20, 0), "p" to prayerBody))
+        assertEquals("Fajr", eNight?.label)
+        assertEquals(at(5, 40).plusDays(1).toInstant().toEpochMilli(), eNight?.atMs)
+
+        val eMidnight = AgentWidgetResolver.resolveEvent(spec, snap(at(0, 10), "p" to prayerBody))
+        assertEquals("Fajr", eMidnight?.label)
+        assertEquals(at(5, 40).toInstant().toEpochMilli(), eMidnight?.atMs)
+    }
+
+    @Test
+    fun times_arabicAndDottedEnglishAmPm_andFalsePositiveGuards() {
+        for (raw in listOf("3:31 م", "3:31م", "3:31 م.", "3:31\u00A0م", "3:31 مساءً", "3:31 مساء", "٣:٣١ م")) {
+            assertEquals(raw, java.time.LocalTime.of(15, 31), WidgetTimes.clock(raw))
+        }
+        assertEquals(java.time.LocalTime.of(12, 27), WidgetTimes.clock("12:27 م"))
+        for (raw in listOf("5:40 ص", "5:40 صباحاً")) {
+            assertEquals(raw, java.time.LocalTime.of(5, 40), WidgetTimes.clock(raw))
+        }
+        for (raw in listOf("12:05 ص", "12:05 صباحاً")) {
+            assertEquals(raw, java.time.LocalTime.of(0, 5), WidgetTimes.clock(raw))
+        }
+        assertEquals(java.time.LocalTime.of(0, 0), WidgetTimes.clock("12:00 صباحاً"))
+        assertEquals(java.time.LocalTime.of(17, 45), WidgetTimes.clock("5:45 p.m."))
+        assertEquals(java.time.LocalTime.of(0, 5), WidgetTimes.clock("12:05 a.m."))
+
+        // False-positive guards
+        assertEquals(java.time.LocalTime.of(8, 0), WidgetTimes.clock("08:00 مع أحمد"))
+        assertEquals(java.time.LocalTime.of(12, 0), WidgetTimes.clock("12:00 صباحي"))
+        assertEquals(java.time.LocalTime.of(12, 0), WidgetTimes.clock("12:00 America/New_York"))
+
+        // Idempotent display
+        assertEquals("3:31 PM", WidgetTimes.display("3:31 م", riyadh))
+        assertEquals("12:05 AM", WidgetTimes.display("12:05 ص", riyadh))
+    }
 }
